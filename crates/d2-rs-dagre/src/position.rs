@@ -48,6 +48,15 @@ pub(super) fn coordinates(model: &BkModel, node_sep: f64, edge_sep: f64) -> BTre
         .enumerate()
         .map(|(index, &id)| (id, index))
         .collect::<IdHashMap<_, _>>();
+    // Dagro's removeBorderNodes drops every border dummy before
+    // translateGraph and gives each compound the extent of its last
+    // left/right border pair, so a compound's leftmost point is its final
+    // left border. Its other border dummies take no part in the translation.
+    let compound_lefts = model
+        .source_border_sides
+        .values()
+        .filter_map(|sides| sides.len().checked_sub(2).map(|index| sides[index]))
+        .collect::<std::collections::BTreeSet<_>>();
     let mut nodes = ids
         .iter()
         .map(|&id| {
@@ -62,7 +71,7 @@ pub(super) fn coordinates(model: &BkModel, node_sep: f64, edge_sep: f64) -> BTre
                         // translateGraph measures original nodes, label dummies,
                         // and container borders after restoring the self-edge labels.
                         span.filter(|&span| {
-                            original || span > 0.0 || model.source_border_nodes.contains(&id)
+                            original || span > 0.0 || compound_lefts.contains(&id)
                         })
                     });
             PositionNode {

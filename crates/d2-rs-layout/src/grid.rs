@@ -2708,7 +2708,7 @@ fn route_grid_cells(
         }
         match router {
             Some(router) => router(graph, result, scope, origin, edges),
-            None => routing::route_edges(graph, result, edges, origin, cancellation),
+            None => route_unshifted(graph, result, edges, origin, cancellation, false),
         }
     };
     let has_loops =
@@ -2817,9 +2817,32 @@ fn route_grid_crossings<'a>(
     if edges.is_empty() {
         return Ok(edges);
     }
+    route_unshifted(graph, result, &edges, origin, cancellation, true)?;
+    Ok(edges)
+}
+
+// d2grid routes while the cells still sit at the cursor and only then shifts
+// the cells and routes by the content origin (PlaceCells, gridDiagram.shift).
+// Tracing in the shifted frame instead can land an ulp below an integer that
+// the unshifted trace reaches after the shift, and export's TruncateDecimals
+// turns that ulp into a 0.001 route difference. Route against the unshifted
+// boxes and add the origin to the result. This is not yet exact: cell
+// positions are accumulated in the shifted frame, so box minus origin can
+// still differ from Go's cursor coordinates by an ulp (open grid witnesses).
+fn route_unshifted(
+    graph: &Graph,
+    result: &mut LayoutResult,
+    edges: &[(EdgeId, &d2_rs_core::Edge)],
+    origin: Point,
+    cancellation: Option<&CancellationToken>,
+    sequence_shapes: bool,
+) -> Result<(), LayoutError> {
+    if origin == Point::default() && !sequence_shapes {
+        return routing::route_edges(graph, result, edges, origin, cancellation);
+    }
     let mut route_graph = Cow::Borrowed(graph);
     let mut local = super::empty_layout_result(&LayoutOptions::default());
-    for &(id, edge) in &edges {
+    for &(id, edge) in edges {
         if let Some(label) = result.edge_labels.get(&id) {
             if graph
                 .edge_label(id)
@@ -2831,7 +2854,9 @@ fn route_grid_crossings<'a>(
         }
         for endpoint in [edge.source, edge.target] {
             local.boxes.entry(endpoint).or_insert_with(|| {
-                if let Some(shape) = super::sequence::routing_shape(graph, endpoint) {
+                if let Some(shape) = super::sequence::routing_shape(graph, endpoint)
+                    .filter(|_| sequence_shapes)
+                {
                     route_graph.to_mut().nodes[endpoint.0 as usize].shape = shape;
                 }
                 if let Some(&label) = result.node_labels.get(&endpoint) {
@@ -2847,7 +2872,7 @@ fn route_grid_crossings<'a>(
     routing::route_edges(
         &route_graph,
         &mut local,
-        &edges,
+        edges,
         Point::default(),
         cancellation,
     )?;
@@ -2863,7 +2888,7 @@ fn route_grid_crossings<'a>(
     result
         .edge_label_percentage_commits
         .extend(local.edge_label_percentage_commits);
-    Ok(edges)
+    Ok(())
 }
 
 fn reserve_loop_tracks(

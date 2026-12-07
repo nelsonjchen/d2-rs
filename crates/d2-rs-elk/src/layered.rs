@@ -10476,6 +10476,129 @@ fn sort_nodes_by_input_model_order(
     arena.layers[layer_id as usize].nodes = nodes;
 }
 
+/// The biggerThan/smallerThan bookkeeping of ELK's model-order comparators,
+/// as elk-go's `preserveorder.TransitiveOrder` stores it: one bit row per
+/// element, numbered in order of first sight. The comparators only test
+/// membership and form unions, so rows of bits replace the source's hash
+/// sets; an absent set and an empty one answer every test the same way.
+/// Unions are applied to live rows in elk-go's order (transitive_order.go).
+#[derive(Default)]
+struct TransitiveOrder {
+    /// Key -> element number + 1 (0 = unseen), indexed by key.
+    index: Vec<u32>,
+    count: usize,
+    /// Row width in 64-bit words.
+    words: usize,
+    rows: usize,
+    bigger: Vec<u64>,
+    smaller: Vec<u64>,
+}
+
+impl TransitiveOrder {
+    fn id(&mut self, key: u32) -> usize {
+        let slot = key as usize;
+        if slot >= self.index.len() {
+            self.index.resize(slot + 1, 0);
+        }
+        if self.index[slot] != 0 {
+            return self.index[slot] as usize - 1;
+        }
+        let id = self.count;
+        self.count += 1;
+        self.index[slot] = self.count as u32;
+        self.reserve(self.count);
+        id
+    }
+
+    /// Room for `n` rows of at least `n` bits each; new bits are zero.
+    fn reserve(&mut self, n: usize) {
+        let words = n.div_ceil(64);
+        if words <= self.words && n <= self.rows {
+            return;
+        }
+        let new_words = if words > self.words {
+            words.max(2 * self.words)
+        } else {
+            self.words
+        };
+        let new_rows = if n > self.rows {
+            n.max(2 * self.rows).max(8)
+        } else {
+            self.rows
+        };
+        let mut bigger = vec![0; new_rows * new_words];
+        let mut smaller = vec![0; new_rows * new_words];
+        for row in 0..self.rows {
+            let (from, to) = (row * self.words, row * new_words);
+            bigger[to..to + self.words].copy_from_slice(&self.bigger[from..from + self.words]);
+            smaller[to..to + self.words].copy_from_slice(&self.smaller[from..from + self.words]);
+        }
+        self.bigger = bigger;
+        self.smaller = smaller;
+        self.words = new_words;
+        self.rows = new_rows;
+    }
+
+    fn has(rows: &[u64], words: usize, row: usize, element: usize) -> bool {
+        rows[row * words + (element >> 6)] & (1 << (element & 63)) != 0
+    }
+
+    fn set(rows: &mut [u64], words: usize, row: usize, element: usize) {
+        rows[row * words + (element >> 6)] |= 1 << (element & 63);
+    }
+
+    /// initializeAndRecall: the recorded order of the pair, if any, checked
+    /// in the source's order.
+    fn recall(&mut self, first: u32, second: u32) -> Option<Ordering> {
+        let f = self.id(first);
+        let s = self.id(second);
+        let w = self.words;
+        if Self::has(&self.bigger, w, f, s) {
+            Some(Ordering::Greater)
+        } else if Self::has(&self.bigger, w, s, f) {
+            Some(Ordering::Less)
+        } else if Self::has(&self.smaller, w, f, s) {
+            Some(Ordering::Less)
+        } else {
+            // The source's fourth test repeats the second biggerThan lookup.
+            None
+        }
+    }
+
+    /// Records bigger > smaller and closes the relation transitively.
+    fn update(&mut self, bigger: u32, smaller: u32) {
+        let b = self.id(bigger);
+        let s = self.id(smaller);
+        let w = self.words;
+        Self::set(&mut self.bigger, w, b, s);
+        Self::set(&mut self.smaller, w, s, b);
+        for word in 0..w {
+            let mut members = self.bigger[s * w + word];
+            while members != 0 {
+                let very_small = (word << 6) | members.trailing_zeros() as usize;
+                Self::set(&mut self.bigger, w, b, very_small);
+                Self::set(&mut self.smaller, w, very_small, b);
+                for index in 0..w {
+                    self.smaller[very_small * w + index] |= self.smaller[b * w + index];
+                }
+                members &= members - 1;
+            }
+        }
+        for word in 0..w {
+            let mut members = self.smaller[b * w + word];
+            while members != 0 {
+                let very_big = (word << 6) | members.trailing_zeros() as usize;
+                Self::set(&mut self.smaller, w, s, very_big);
+                Self::set(&mut self.bigger, w, very_big, s);
+                for index in 0..w {
+                    self.bigger[very_big * w + index] |= self.bigger[s * w + index];
+                }
+                members &= members - 1;
+            }
+        }
+    }
+}
+
 /// Stateful equivalent of ELK's `ModelOrderNodeComparator` for the D2
 /// `NODES_AND_EDGES` profile. Keeping comparison history matters because the
 /// source uses insertion sort with a non-transitive comparator around long
@@ -10488,8 +10611,7 @@ struct InputModelNodeComparator<'a> {
     layer_id: LayerId,
     #[cfg(feature = "diagnostic-traces")]
     comparison_index: usize,
-    bigger_than: BTreeMap<LNodeId, BTreeSet<LNodeId>>,
-    smaller_than: BTreeMap<LNodeId, BTreeSet<LNodeId>>,
+    order: TransitiveOrder,
 }
 
 impl<'a> InputModelNodeComparator<'a> {
@@ -10507,8 +10629,7 @@ impl<'a> InputModelNodeComparator<'a> {
             layer_id: _layer_id,
             #[cfg(feature = "diagnostic-traces")]
             comparison_index: 0,
-            bigger_than: BTreeMap::new(),
-            smaller_than: BTreeMap::new(),
+            order: TransitiveOrder::default(),
         }
     }
 
@@ -10626,23 +10747,8 @@ impl<'a> InputModelNodeComparator<'a> {
     }
 
     fn initialize_and_recall(&mut self, first: LNodeId, second: LNodeId) -> Option<Ordering> {
-        self.bigger_than.entry(first).or_default();
-        self.bigger_than.entry(second).or_default();
-        self.smaller_than.entry(first).or_default();
-        self.smaller_than.entry(second).or_default();
-        if self.bigger_than[&first].contains(&second) {
-            return Some(Ordering::Greater);
-        }
-        if self.bigger_than[&second].contains(&first) {
-            return Some(Ordering::Less);
-        }
-        if self.smaller_than[&first].contains(&second) {
-            return Some(Ordering::Less);
-        }
-        // Match elk-go's second biggerThan lookup in this branch verbatim.
-        if self.smaller_than[&second].contains(&first) && self.bigger_than[&second].contains(&first)
-        {
-            return Some(Ordering::Greater);
+        if let Some(order) = self.order.recall(first, second) {
+            return Some(order);
         }
         None
     }
@@ -10900,27 +11006,7 @@ impl<'a> InputModelNodeComparator<'a> {
     }
 
     fn update(&mut self, bigger: LNodeId, smaller: LNodeId) {
-        self.bigger_than.entry(bigger).or_default().insert(smaller);
-        self.smaller_than.entry(smaller).or_default().insert(bigger);
-        let very_small = self.bigger_than.get(&smaller).cloned().unwrap_or_default();
-        let very_big = self.smaller_than.get(&bigger).cloned().unwrap_or_default();
-        for node in &very_small {
-            self.bigger_than.entry(bigger).or_default().insert(*node);
-            self.smaller_than.entry(*node).or_default().insert(bigger);
-            for descendant in &very_big {
-                self.smaller_than
-                    .entry(*node)
-                    .or_default()
-                    .insert(*descendant);
-            }
-        }
-        for node in &very_big {
-            self.smaller_than.entry(smaller).or_default().insert(*node);
-            self.bigger_than.entry(*node).or_default().insert(smaller);
-            for ancestor in &very_small {
-                self.bigger_than.entry(*node).or_default().insert(*ancestor);
-            }
-        }
+        self.order.update(bigger, smaller);
     }
 }
 
@@ -10990,8 +11076,7 @@ struct InputModelPortComparator<'a> {
     port_model_order: bool,
     #[cfg(feature = "diagnostic-traces")]
     comparison_index: usize,
-    bigger_than: BTreeMap<LPortId, BTreeSet<LPortId>>,
-    smaller_than: BTreeMap<LPortId, BTreeSet<LPortId>>,
+    order: TransitiveOrder,
 }
 
 impl<'a> InputModelPortComparator<'a> {
@@ -11011,8 +11096,7 @@ impl<'a> InputModelPortComparator<'a> {
             port_model_order: false,
             #[cfg(feature = "diagnostic-traces")]
             comparison_index: 0,
-            bigger_than: BTreeMap::new(),
-            smaller_than: BTreeMap::new(),
+            order: TransitiveOrder::default(),
         }
     }
 
@@ -11254,22 +11338,8 @@ impl<'a> InputModelPortComparator<'a> {
     }
 
     fn initialize_and_recall(&mut self, first: LPortId, second: LPortId) -> Option<Ordering> {
-        self.bigger_than.entry(first).or_default();
-        self.bigger_than.entry(second).or_default();
-        self.smaller_than.entry(first).or_default();
-        self.smaller_than.entry(second).or_default();
-        if self.bigger_than[&first].contains(&second) {
-            return Some(Ordering::Greater);
-        }
-        if self.bigger_than[&second].contains(&first) {
-            return Some(Ordering::Less);
-        }
-        if self.smaller_than[&first].contains(&second) {
-            return Some(Ordering::Less);
-        }
-        if self.smaller_than[&second].contains(&first) && self.bigger_than[&second].contains(&first)
-        {
-            return Some(Ordering::Greater);
+        if let Some(order) = self.order.recall(first, second) {
+            return Some(order);
         }
         None
     }
@@ -11289,27 +11359,7 @@ impl<'a> InputModelPortComparator<'a> {
     }
 
     fn update(&mut self, bigger: LPortId, smaller: LPortId) {
-        self.bigger_than.entry(bigger).or_default().insert(smaller);
-        self.smaller_than.entry(smaller).or_default().insert(bigger);
-        let very_small = self.bigger_than.get(&smaller).cloned().unwrap_or_default();
-        let very_big = self.smaller_than.get(&bigger).cloned().unwrap_or_default();
-        for node in &very_small {
-            self.bigger_than.entry(bigger).or_default().insert(*node);
-            self.smaller_than.entry(*node).or_default().insert(bigger);
-            for descendant in &very_big {
-                self.smaller_than
-                    .entry(*node)
-                    .or_default()
-                    .insert(*descendant);
-            }
-        }
-        for node in &very_big {
-            self.smaller_than.entry(smaller).or_default().insert(*node);
-            self.bigger_than.entry(*node).or_default().insert(smaller);
-            for ancestor in &very_small {
-                self.bigger_than.entry(*node).or_default().insert(*ancestor);
-            }
-        }
+        self.order.update(bigger, smaller);
     }
 }
 

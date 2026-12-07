@@ -12,6 +12,12 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- Dagre no longer shifts nested layouts right when an inner container border
+  sits left of the last one: like Go's dagro, only each container's last
+  border pair sets the layout's left edge.
+- Edges into large grid diagrams are routed in Go's unshifted frame, fixing
+  0.001 px route differences on many dagre and ELK grids (some remain).
+
 - PNG renders of multi-board documents and `--target` boards rewrite board
   links as SVG does, so the PNG link appendix shows `../index.png` instead of
   `root`.
@@ -31,6 +37,9 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Changed
 
+- ELK layout of large diagrams is up to 3.6x faster: model-order preservation
+  uses elk-go's bitset transitive order instead of rebuilding ordered sets on
+  every comparison.
 - PNG export uses less memory on wide diagrams. The renderer reuses one band
   canvas, as Go does; the encoder takes rendered bands without copying them;
   and bands over 8 MiB are encoded on the rendering thread, keeping one band
