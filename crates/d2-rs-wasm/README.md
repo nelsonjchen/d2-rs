@@ -223,14 +223,14 @@ Measured against `d2js` built from Go D2 v0.10.1, on Linux arm64.
 - **Output:** on 12 upstream e2e cases with all 3 layout engines, all 36 SVGs
   are byte-identical to `d2js`'s, and all 65 WASM differential cases match.
 - **Speed:** the per-case median Rust/Go wall-time ratio for compile and
-  render is 0.42x with dagre, 0.41x with ELK and 0.41x with TALA; total wall
-  time over all 12 cases is 0.38x, 0.38x and 0.36x. Median peak memory is
-  0.52x, 0.55x and 0.80x.
+  render is 0.41x with dagre, 0.41x with ELK and 0.40x with TALA; total wall
+  time over all 12 cases is 0.38x, 0.37x and 0.35x. Median peak memory is
+  0.52x, 0.52x and 0.79x.
 
 | | Go `d2js` | `@d2-rs/wasm` |
 |---|---:|---:|
-| Module size, raw / gzip -9 / Brotli 11 | 48.0 / 12.3 / 8.9 MB | 28.9 / 9.5 / 6.3 MB |
-| Startup (instantiate + init) | ~283 ms | ~48 ms |
+| Module size, raw / gzip -9 / Brotli 11 | 48.0 / 12.3 / 8.9 MB | 28.9 / 9.5 / 6.4 MB |
+| Startup (instantiate + init) | ~278 ms | ~47 ms |
 
 Upstream `master` (after v0.10.1) is moving `d2js` to TinyGo with a 12 MB
 raw, 4.1 MB Brotli size budget, which would be smaller than this module; it

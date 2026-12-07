@@ -10,6 +10,11 @@ Each release names the upstream Go D2 commit it matches, from
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-07
+
+Matches Go D2 v0.10.1. Crates, the npm package, prebuilt binaries and Windows
+installers.
+
 ### Fixed
 
 - A root-level `class:` now applies its direction and grid settings to the
@@ -70,7 +75,6 @@ Each release names the upstream Go D2 commit it matches, from
   border pair sets the layout's left edge.
 - Edges into large grid diagrams are routed in Go's unshifted frame, fixing
   0.001 px route differences on many dagre and ELK grids (some remain).
-
 - PNG renders of multi-board documents and `--target` boards rewrite board
   links as SVG does, so the PNG link appendix shows `../index.png` instead of
   `root`.
@@ -90,6 +94,11 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Changed
 
+- The README, `docs/BENCHMARKS.md` and the npm package README report a
+  benchmark rerun against Go D2 v0.10.1 on Linux arm64. Rows over Go on the
+  whole corpus drop from 73 to 22, all TALA SVG and TXT wall time at most
+  1.13x (was 1.19x); no PNG row now peaks above Go's memory and no GIF row is
+  slower. Known gap: the MCP `storyboard` tool still errors on valid documents.
 - TALA placement and routing do less copying and allocation (shared owner
   score sessions, boxed symmetry workspaces, borrowed label boxes and search
   guards): 0.4-2% faster wall time on the gate boards, byte-identical output
@@ -108,8 +117,9 @@ Each release names the upstream Go D2 commit it matches, from
   canvas, as Go does; the encoder takes rendered bands without copying them;
   and bands over 8 MiB are encoded on the rendering thread, keeping one band
   instead of two. On the PNG corpus, rows using more memory than Go drop from
-  65 (up to 1.50x, `slow_grid` and `grid_oom`) to 8 (at most 1.04x), and median
-  wall time improves. Output is unchanged.
+  65 (up to 1.50x, `slow_grid` and `grid_oom`) to 8 (at most 1.04x) on a
+  development VM, and to none in the release benchmark; median wall time
+  improves. Output is unchanged.
 - Animated GIF export of small diagrams is up to 2x faster: GIF color
   quantization skips the palette search and error diffusion for pixels whose
   color maps exactly to a palette entry, and counts palette slots without a
@@ -530,6 +540,7 @@ Matches Go D2 `master` at 6a7b48378, as 0.1.0 does.
   path separators in diagnostics and one TALA layout differ in tests.
 
 [Unreleased]: https://github.com/nelsonjchen/d2-rs/commits/main
+[0.1.14]: https://crates.io/crates/d2-rs/0.1.14
 [0.1.13]: https://crates.io/crates/d2-rs/0.1.13
 [0.1.12]: https://crates.io/crates/d2-rs/0.1.12
 [0.1.11]: https://crates.io/crates/d2-rs/0.1.11

@@ -6,10 +6,10 @@ measured, and the caveats. Every timed row also compares the outputs.
 Go D2 here is the published v0.10.1 release binary for Linux arm64
 (checksum-verified), including its bundled TALA engine, and `d2js` built
 from the v0.10.1 source with the pinned toolchain. A row only counts if both
-produced the same output. d2-rs is 0.1.12 (public `main` 172a7873).
+produced the same output. d2-rs is 0.1.14 (public `main` 88f9ff86).
 
 **Host:** one GCP c4a-standard-16 spot VM (arm64, 16 vCPUs), created for the
-run, idle apart from the benchmark, and deleted afterwards (2026-12-05).
+run, idle apart from the benchmark, and deleted afterwards (2026-12-07).
 
 ## Correctness first
 
@@ -39,15 +39,16 @@ Rust/Go ratios (below 1.0 means d2-rs is faster or smaller):
 
 | Engine | median wall | total wall | worst wall | median peak RSS | worst peak RSS |
 |---|---:|---:|---:|---:|---:|
-| Dagre | 0.37x | 0.43x | 0.79x | 0.67x | 0.81x |
-| ELK | 0.40x | 0.46x | 0.80x | 0.69x | 0.86x |
-| TALA | 0.72x | 0.95x | 1.07x | 0.74x | 0.92x |
+| Dagre | 0.36x | 0.38x | 0.79x | 0.68x | 0.80x |
+| ELK | 0.39x | 0.42x | 0.82x | 0.73x | 0.84x |
+| TALA | 0.70x | 0.94x | 1.05x | 0.77x | 0.90x |
 
 Go D2 v0.10.1 made TALA much faster than the master commit this table was
 first measured against (TALA then: 0.71x median, 0.88x total, 0.92x worst).
-One TALA row is over Go: `stable/dense` SVG at 1.07x. The largest TALA
-board, `real_world/tpmjs_architecture`, takes 1.11 s against Go's 1.09 s,
-with 145 MB peak RSS against 158 MB.
+Two TALA rows are over Go: `stable/arrowhead_scaling` SVG at 1.05x and
+`stable/dense` SVG at 1.04x (0.1.13: 1.06x and 1.07x). The largest TALA
+board, `real_world/tpmjs_architecture`, is level: 1.102 s against Go's
+1.100 s, with 145 MB peak RSS against 161 MB.
 
 The cases are:
 - `measured/empty-shape`, `regression/empty_nested_grid`, `stable/li2`;
@@ -77,16 +78,16 @@ uv run python scripts/perf-bench.py --rust target/release/d2-rs \
 
 | Engine | median wall | total wall | worst wall | median peak RSS |
 |---|---:|---:|---:|---:|
-| Dagre | 0.42x | 0.38x | 0.52x | 0.52x |
-| ELK | 0.41x | 0.38x | 0.49x | 0.55x |
-| TALA | 0.41x | 0.36x | 0.48x | 0.80x |
+| Dagre | 0.41x | 0.38x | 0.52x | 0.52x |
+| ELK | 0.41x | 0.37x | 0.50x | 0.52x |
+| TALA | 0.40x | 0.35x | 0.56x | 0.79x |
 
 | | Go `d2js` | d2-rs |
 |---|---:|---:|
-| Module size, raw / gzip -9 / Brotli 11 | 48.0 / 12.3 / 8.9 MB | 28.9 / 9.5 / 6.3 MB |
-| Startup (instantiate + init) | ~283 ms | ~48 ms |
-| TALA `tpmjs_architecture` | 19.8 s | 6.9 s |
-| TALA `arrowhead_scaling` | 7.6 s | 2.8 s |
+| Module size, raw / gzip -9 / Brotli 11 | 48.0 / 12.3 / 8.9 MB | 28.9 / 9.5 / 6.4 MB |
+| Startup (instantiate + init) | ~278 ms | ~47 ms |
+| TALA `tpmjs_architecture` | 19.7 s | 6.8 s |
+| TALA `arrowhead_scaling` | 7.6 s | 2.7 s |
 
 TALA's lead is larger in WASM than natively. In WASM, Go runs its goroutines on
 one thread, so the concurrent TALA seeds lose their parallelism; d2-rs also
@@ -110,30 +111,28 @@ Rust/Go ratios on Linux arm64:
 
 | Output | median wall | median peak RSS | rows slower than Go | rows larger than Go |
 |---|---:|---:|---:|---:|
-| SVG, Dagre / ELK | 0.28x / 0.28x | 0.66x / 0.66x | 0 | 0 |
-| SVG, TALA | 0.42x | 0.74x | 12 of 297 | 0 |
-| TXT, Dagre / ELK | 0.25x / 0.25x | 0.66x / 0.66x | 0 | 0 |
-| TXT, TALA | 0.40x | 0.73x | 13 of 296 | 0 |
-| PNG, Dagre / ELK / TALA | 0.36x / 0.36x / 0.44x | 0.78x / 0.77x / 0.83x | 0 | 46 of 886 |
-| PDF, Dagre / ELK / TALA | 0.40x / 0.40x / 0.44x | 0.70x / 0.71x / 0.75x | 0 | 0 |
-| PPTX, Dagre / ELK / TALA | 0.35x / 0.35x / 0.41x | 0.72x / 0.72x / 0.78x | 0 | 0 |
-| GIF, Dagre / ELK / TALA | 0.42x / 0.42x / 0.48x | 0.69x / 0.70x / 0.76x | 2 of 261 (TALA) | 0 |
+| SVG, Dagre / ELK | 0.28x / 0.28x | 0.69x / 0.71x | 0 | 0 |
+| SVG, TALA | 0.40x | 0.77x | 11 of 297 | 0 |
+| TXT, Dagre / ELK | 0.25x / 0.25x | 0.68x / 0.68x | 0 | 0 |
+| TXT, TALA | 0.38x | 0.75x | 11 of 296 | 0 |
+| PNG, Dagre / ELK / TALA | 0.33x / 0.34x / 0.41x | 0.76x / 0.77x / 0.82x | 0 | 0 |
+| PDF, Dagre / ELK / TALA | 0.40x / 0.40x / 0.44x | 0.71x / 0.72x / 0.76x | 0 | 0 |
+| PPTX, Dagre / ELK / TALA | 0.35x / 0.35x / 0.41x | 0.73x / 0.75x / 0.79x | 0 | 0 |
+| GIF, Dagre / ELK / TALA | 0.31x / 0.31x / 0.37x | 0.71x / 0.73x / 0.78x | 0 | 0 |
 
-73 rows of 5,382 are over Go on one measure, against none at the previous
-pin:
+22 rows of 5,382 are over Go, all on TALA wall time (0.1.13: 73 rows,
+including 46 PNG rows over Go's peak RSS and 2 TALA GIF rows over its wall
+time):
 
-- **TALA, wall time (25 SVG/TXT rows):** mid-size boards where Go v0.10.1's
-  faster TALA now edges ahead, at most 1.19x (`stable/nesting_power`, 0.42 s
-  against 0.35 s), then `stable/us_map` and `real_world/mocha_soc` at 1.13x;
-  `real_world/tpmjs_architecture` is level at 1.02x.
-- **PNG, peak RSS (46 rows):** grid-heavy boards reach up to 1.51x Go's peak
-  RSS (`regression/slow_grid`, `regression/grid_oom`), while still taking
-  0.24-0.6x Go's wall time.
-- **GIF, wall time (2 TALA rows):** boards under 50 ms, at most 1.29x
-  (`txtar/bidirectional-connection-animation`, 58 ms against 45 ms).
+- **TALA, wall time (11 SVG and 11 TXT rows):** mid-size boards where Go
+  v0.10.1's faster TALA edges ahead, at most 1.13x (`stable/nesting_power`
+  SVG, 0.40 s against 0.35 s), then `stable/us_map` at 1.12x and
+  `real_world/mocha_soc` and `real_world/queue_workers` at 1.08-1.10x;
+  `real_world/tpmjs_architecture` is level at 1.00x. Peak RSS stays at
+  0.72-0.96x Go's.
 
-The binaries: d2-rs is 42.7 MB on Linux arm64 against Go v0.10.1's 39.9 MB
-(1.07x).
+The binaries: d2-rs is 43.0 MB on Linux arm64 against Go v0.10.1's 39.9 MB
+(1.08x).
 
 Reproduce (Go oracle and e2e case dump as for perf-bench; about 30 minutes):
 

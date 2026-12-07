@@ -27,26 +27,26 @@ to Go's. Rust/Go ratios on Linux arm64, lower is better:
 
 | Output | Median wall time | Median peak RSS | Rows over Go |
 |---|---:|---:|---:|
-| SVG, Dagre / ELK | 0.28× / 0.28× | 0.66× / 0.66× | 0 of ~295 each |
-| SVG, TALA | 0.42× | 0.74× | 12 of 297 slower |
-| PNG / PDF / PPTX / GIF / TXT | 0.25–0.48× | 0.66–0.83× | 46 PNG rows larger; 15 TALA GIF/TXT rows slower |
-| WebAssembly vs `d2js`, per engine (36 rows) | 0.41–0.42× | 0.52–0.80× | 0 of 36 |
+| SVG, Dagre / ELK | 0.28× / 0.28× | 0.69× / 0.71× | 0 of ~295 each |
+| SVG, TALA | 0.40× | 0.77× | 11 of 297 slower |
+| PNG / PDF / PPTX / GIF / TXT | 0.25–0.44× | 0.68–0.82× | 11 TALA TXT rows slower |
+| WebAssembly vs `d2js`, per engine (36 rows) | 0.40–0.41× | 0.52–0.79× | 0 of 36 |
 
-Go D2 v0.10.1 made TALA much faster, so TALA is now the closest race: 25
-mid-size SVG and TXT boards are slower than Go, by at most 1.19×, and the
+Go D2 v0.10.1 made TALA much faster, so TALA is the closest race: 22
+mid-size SVG and TXT boards are slower than Go, by at most 1.13×, and the
 largest benchmark board (`tpmjs_architecture`) is level. Beating v0.10.1 by a
-wide margin will take further structural work in TALA. PNG export is 2–4×
-faster than Go everywhere, but some grid-heavy boards peak at up to 1.5× Go's
-memory.
+wide margin will take further structural work in TALA. Every other row is
+faster and smaller than Go, including PNG export, which no longer peaks above
+Go's memory on grid-heavy boards.
 
 The WebAssembly row gives the range of the three engines' median ratios for
-compile and render in Node; total wall time is 0.36–0.38× Go's. The module is
-28.9 MB raw, 9.5 MB gzipped and 6.3 MB with Brotli, about 60% of v0.10.1's
-`d2js` (48.0, 12.3 and 8.9 MB), and starts in about 48 ms against 283 ms.
+compile and render in Node; total wall time is 0.35–0.38× Go's. The module is
+28.9 MB raw, 9.5 MB gzipped and 6.4 MB with Brotli, about 60% of v0.10.1's
+`d2js` (48.0, 12.3 and 8.9 MB), and starts in about 47 ms against 278 ms.
 Upstream `master` is moving `d2js` to TinyGo with a 12 MB raw, 4.1 MB Brotli
 budget, which would be smaller; this module is not yet size-optimized. The
-native CLI is larger than Go's: 42.7 MB against 39.9 MB on Linux arm64
-(1.07×). See
+native CLI is larger than Go's: 43.0 MB against 39.9 MB on Linux arm64
+(1.08×). See
 [benchmarks](https://github.com/nelsonjchen/d2-rs/blob/main/docs/BENCHMARKS.md) for every row over Go, the generated scale
 sweep, the method and caveats.
 
@@ -58,9 +58,9 @@ pass, and every retained golden that the pinned Go still reproduces (51 of
 x86-64 (Linux), each against Go built for that architecture, since Go's float
 output differs slightly between them
 ([details](https://github.com/nelsonjchen/d2-rs/blob/main/docs/FIXTURES.md#host-architecture)). Benchmarks were measured on
-arm64 and in Node. Windows runs the default test tier in CI; the e2e boards
-were last qualified natively on Windows (MSVC) and under Wine at the previous
-pin.
+arm64 and in Node. Windows CI compiles the tests but does not run them; the
+default test tier and the e2e boards were last qualified natively on Windows
+(MSVC) and under Wine at the previous pin.
 
 **Differential runs:** the pinned Go CLI and d2-rs render the same upstream
 inputs and mutations of them under the same options. All 906 CLI cases, 65
@@ -81,9 +81,9 @@ Windows), the license and third-party notices, and a `Makefile` that installs
 the binary:
 
 ```sh
-curl -fsSLO https://github.com/nelsonjchen/d2-rs/releases/download/v0.1.13/d2-rs-v0.1.13-linux-amd64.tar.gz
-tar -xzf d2-rs-v0.1.13-linux-amd64.tar.gz
-make -C d2-rs-v0.1.13 install   # to /usr/local, or ~/.local if that is not writable
+curl -fsSLO https://github.com/nelsonjchen/d2-rs/releases/download/v0.1.14/d2-rs-v0.1.14-linux-amd64.tar.gz
+tar -xzf d2-rs-v0.1.14-linux-amd64.tar.gz
+make -C d2-rs-v0.1.14 install   # to /usr/local, or ~/.local if that is not writable
 ```
 
 The Linux binaries need glibc 2.35 or newer. On macOS, a binary downloaded with
