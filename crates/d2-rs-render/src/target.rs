@@ -12,6 +12,7 @@ pub(crate) mod d2svg;
 mod decode;
 pub(super) mod from_graph;
 #[doc(hidden)]
+pub mod motion_lint;
 pub mod playback;
 #[doc(hidden)]
 pub mod transitions;

@@ -12,6 +12,11 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- `d2 lint --motion` and the MCP `lint_motion` tool now report Go's motion
+  findings (crowded starts, label reading time, replacements) with Go's error
+  order. MCP replies escape and order JSON like Go, and `tools/list` lists
+  Go's five tools; the `storyboard` tool still errors on valid documents
+  until its renderer is ported.
 - Compiler diagnostics follow Go more closely: no warnings alongside IR
   errors, no deprecation warnings for maps Go never compiles (vars, unused
   classes, nulled objects), shape-option errors in Go's order, keyword error

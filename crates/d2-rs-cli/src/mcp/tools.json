@@ -1,165 +1,312 @@
 [
   {
-    "name": "guide",
-    "title": "D2 language guide",
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Return the D2 language guide for the D2 version this server runs. Call it once before writing D2 if you have not read it in this conversation. Topic \"core\" covers syntax, house style and common mistakes. Topic \"reference\" lists every shape, style keyword, arrowhead, theme and layout engine.",
     "inputSchema": {
-      "type": "object",
       "additionalProperties": false,
       "properties": {
         "topic": {
-          "type": "string",
+          "description": "core: syntax, house style and common mistakes. reference: every shape, style keyword, arrowhead, theme and layout engine. Default core.",
           "enum": [
             "core",
             "reference"
           ],
-          "description": "core: syntax, house style and common mistakes. reference: every shape, style keyword, arrowhead, theme and layout engine. Default core."
+          "type": "string"
         }
-      }
+      },
+      "type": "object"
     },
-    "annotations": {
-      "readOnlyHint": true,
-      "idempotentHint": true,
-      "openWorldHint": false
-    }
+    "name": "guide",
+    "title": "D2 language guide"
   },
   {
-    "name": "check",
-    "title": "Check D2 source",
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Check D2 source without rendering. Returns errors and advisory warnings with source positions. Warnings include a rule code. Set fmt to true to also get the canonically formatted source.",
     "inputSchema": {
-      "type": "object",
       "additionalProperties": false,
       "properties": {
-        "source": {
-          "type": "string",
-          "description": "D2 source text. Pass exactly one of source and path."
-        },
-        "path": {
-          "type": "string",
-          "description": "Path to a .d2 file, absolute or relative to the server root. Available only when the server was started with --root. Pass exactly one of source and path."
-        },
-        "warn": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": ["unmatched-glob", "overwritten-style"]
-          },
-          "description": "Enable optional source warnings in addition to the defaults."
-        },
-        "layout": {
-          "type": "string",
-          "enum": ["dagre", "elk", "tala"],
-          "description": "Override the diagram's layout engine for layout-dependent warnings. No layout is run."
-        },
         "fmt": {
-          "type": "boolean",
-          "description": "Also return the canonically formatted source. Default false."
-        }
-      }
-    },
-    "outputSchema": {
-      "type": "object",
-      "required": ["ok", "diagnostics", "warnings"],
-      "properties": {
-        "ok": {
-          "type": "boolean",
-          "description": "True when the source compiles, including when it has warnings."
-        },
-        "diagnostics": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "description": "Source range with one-based lines and UTF-8 byte columns. The end is exclusive.",
-            "required": ["severity", "message", "line", "column", "end_line", "end_column"],
-            "properties": {
-              "severity": {"enum": ["error", "warning"]},
-              "code": {
-                "type": "string",
-                "description": "Stable rule code for a warning."
-              },
-              "file": {"type": "string"},
-              "line": {"type": "integer"},
-              "column": {"type": "integer"},
-              "end_line": {"type": "integer"},
-              "end_column": {"type": "integer"},
-              "message": {"type": "string"}
-            }
-          }
-        },
-        "warnings": {
-          "type": "array",
-          "items": {"type": "string"},
-          "description": "Human-readable versions of the warning diagnostics."
-        },
-        "shapes": {"type": "integer"},
-        "connections": {"type": "integer"},
-        "formatted": {"type": "string"},
-        "changed": {"type": "boolean"}
-      }
-    },
-    "annotations": {
-      "readOnlyHint": true,
-      "idempotentHint": true,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "render",
-    "title": "Render D2 diagram",
-    "description": "Compile D2 source and return the rendered diagram. By default returns a PNG image you can look at. If the source has errors, returns them with line and column so you can fix the source and call render again. Always look at the result before telling the user the diagram is done: check that nothing overlaps, that text is readable, and that the flow reads in the direction you intended.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "source": {
-          "type": "string",
-          "description": "D2 source text. Pass exactly one of source and path."
-        },
-        "path": {
-          "type": "string",
-          "description": "Path to a .d2 file, absolute or relative to the server root. Available only when the server was started with --root. Pass exactly one of source and path."
-        },
-        "format": {
-          "type": "string",
-          "enum": [
-            "png",
-            "svg",
-            "txt"
-          ],
-          "description": "png (default) returns an image you can look at. txt returns a text drawing, the cheapest way to check structure. svg returns the full SVG source, which is large: ask for it only to save a file."
+          "description": "Also return the canonically formatted source. Default false.",
+          "type": "boolean"
         },
         "layout": {
-          "type": "string",
+          "description": "Override the diagram's layout engine for layout-dependent warnings. No layout is run.",
           "enum": [
             "dagre",
             "elk",
             "tala"
           ],
-          "description": "Layout engine. Omit to use the diagram's own setting, which defaults to dagre. Use tala for software architecture diagrams with containers."
+          "type": "string"
         },
-        "theme": {
-          "type": "integer",
-          "description": "Theme ID. Omit to use the diagram's own setting. Call guide with topic reference for the list."
+        "path": {
+          "description": "Path to a .d2 file, absolute or relative to the server root. Available only when the server was started with --root. Pass exactly one of source and path.",
+          "type": "string"
+        },
+        "source": {
+          "description": "D2 source text. Pass exactly one of source and path.",
+          "type": "string"
+        },
+        "warn": {
+          "description": "Enable optional source warnings in addition to the defaults.",
+          "items": {
+            "enum": [
+              "unmatched-glob",
+              "overwritten-style"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "name": "check",
+    "outputSchema": {
+      "properties": {
+        "changed": {
+          "type": "boolean"
+        },
+        "connections": {
+          "type": "integer"
+        },
+        "diagnostics": {
+          "items": {
+            "description": "Source range with one-based lines and UTF-8 byte columns. The end is exclusive.",
+            "properties": {
+              "code": {
+                "description": "Stable rule code for a warning.",
+                "type": "string"
+              },
+              "column": {
+                "type": "integer"
+              },
+              "end_column": {
+                "type": "integer"
+              },
+              "end_line": {
+                "type": "integer"
+              },
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              },
+              "severity": {
+                "enum": [
+                  "error",
+                  "warning"
+                ]
+              }
+            },
+            "required": [
+              "severity",
+              "message",
+              "line",
+              "column",
+              "end_line",
+              "end_column"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "formatted": {
+          "type": "string"
+        },
+        "ok": {
+          "description": "True when the source compiles, including when it has warnings.",
+          "type": "boolean"
+        },
+        "shapes": {
+          "type": "integer"
+        },
+        "warnings": {
+          "description": "Human-readable versions of the warning diagnostics.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "diagnostics",
+        "warnings"
+      ],
+      "type": "object"
+    },
+    "title": "Check D2 source"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Review the animation timeline for motion and readability issues. Returns advisory diagnostics with board paths, source positions, rule codes, and suggestions. Use storyboard to inspect the result after editing.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "animate_duration": {
+          "description": "Transition duration in milliseconds for steps, scenarios, and linked-layer zooms. Omit to use the source setting. Zero disables interpolation.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "animate_interval": {
+          "description": "Minimum milliseconds per board. Omit to use the source setting. The default is 1000 ms.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "layout": {
+          "description": "Layout engine. Omit to use the diagram's own setting, which defaults to dagre. Use tala for software architecture diagrams with containers.",
+          "enum": [
+            "dagre",
+            "elk",
+            "tala"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "Path to a .d2 file, absolute or relative to the server root. Available only when the server was started with --root. Pass exactly one of source and path.",
+          "type": "string"
         },
         "sketch": {
-          "type": "boolean",
-          "description": "Hand-drawn look."
+          "description": "Hand-drawn look.",
+          "type": "boolean"
         },
-        "target": {
-          "type": "string",
-          "description": "Board to render, for example layers.api or scenarios.failover. Omit for the root board."
+        "source": {
+          "description": "D2 source text. Pass exactly one of source and path.",
+          "type": "string"
+        },
+        "theme": {
+          "description": "Theme ID. Omit to use the diagram's own setting. Call guide with topic reference for the list.",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "lint_motion",
+    "title": "Lint D2 motion"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Compile D2 source and return the rendered diagram. By default returns a PNG image you can look at. If the source has errors, returns them with line and column so you can fix the source and call render again. Always look at the result before telling the user the diagram is done: check that nothing overlaps, that text is readable, and that the flow reads in the direction you intended.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "description": "png (default) returns an image you can look at. txt returns a text drawing, the cheapest way to check structure. svg returns the full SVG source, which is large: ask for it only to save a file.",
+          "enum": [
+            "png",
+            "svg",
+            "txt"
+          ],
+          "type": "string"
+        },
+        "layout": {
+          "description": "Layout engine. Omit to use the diagram's own setting, which defaults to dagre. Use tala for software architecture diagrams with containers.",
+          "enum": [
+            "dagre",
+            "elk",
+            "tala"
+          ],
+          "type": "string"
         },
         "max_dimension": {
-          "type": "integer",
-          "description": "png only. Longest side of the image in pixels, from 256 to 4096. Default 1568."
+          "description": "png only. Longest side of the image in pixels, from 256 to 4096. Default 1568.",
+          "type": "integer"
+        },
+        "path": {
+          "description": "Path to a .d2 file, absolute or relative to the server root. Available only when the server was started with --root. Pass exactly one of source and path.",
+          "type": "string"
+        },
+        "sketch": {
+          "description": "Hand-drawn look.",
+          "type": "boolean"
+        },
+        "source": {
+          "description": "D2 source text. Pass exactly one of source and path.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Board to render, for example layers.api or scenarios.failover. Omit for the root board.",
+          "type": "string"
+        },
+        "theme": {
+          "description": "Theme ID. Omit to use the diagram's own setting. Call guide with topic reference for the list.",
+          "type": "integer"
         }
-      }
+      },
+      "type": "object"
     },
+    "name": "render",
+    "title": "Render D2 diagram"
+  },
+  {
     "annotations": {
-      "readOnlyHint": true,
       "idempotentHint": true,
-      "openWorldHint": true
-    }
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Return one PNG contact sheet sampled from the animation timeline. Inspect the labeled frames in playback order. Frame metadata gives the board path and timestamp in milliseconds for each panel.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "animate_duration": {
+          "description": "Transition duration in milliseconds for steps, scenarios, and linked-layer zooms. Omit to use the source setting. Zero disables interpolation.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "animate_interval": {
+          "description": "Minimum milliseconds per board. Omit to use the source setting. The default is 1000 ms.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "layout": {
+          "description": "Layout engine. Omit to use the diagram's own setting, which defaults to dagre. Use tala for software architecture diagrams with containers.",
+          "enum": [
+            "dagre",
+            "elk",
+            "tala"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "Path to a .d2 file, absolute or relative to the server root. Available only when the server was started with --root. Pass exactly one of source and path.",
+          "type": "string"
+        },
+        "sketch": {
+          "description": "Hand-drawn look.",
+          "type": "boolean"
+        },
+        "source": {
+          "description": "D2 source text. Pass exactly one of source and path.",
+          "type": "string"
+        },
+        "theme": {
+          "description": "Theme ID. Omit to use the diagram's own setting. Call guide with topic reference for the list.",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "storyboard",
+    "title": "Review a D2 animation"
   }
 ]

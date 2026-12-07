@@ -94,9 +94,9 @@ fn mcp_flushes_pipeline_checks_after_stdin_closes() {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["guide", "check", "render"]
+        ["guide", "check", "lint_motion", "render", "storyboard"]
     );
-    assert_eq!(tools[2]["_meta"]["ui"]["resourceUri"], "ui://d2/viewer");
+    assert_eq!(tools[3]["_meta"]["ui"]["resourceUri"], "ui://d2/viewer");
     assert_eq!(
         replies[&3]["result"]["structuredContent"],
         json!({
@@ -403,7 +403,7 @@ fn mcp_root_checks_requested_and_opened_file_types() {
     fs::remove_dir_all(dir).unwrap();
 
     assert_eq!(replies[&1]["result"]["capabilities"], json!({"tools":{}}));
-    assert!(replies[&2]["result"]["tools"][2].get("_meta").is_none());
+    assert!(replies[&2]["result"]["tools"][3].get("_meta").is_none());
     assert_eq!(
         replies[&3]["result"]["structuredContent"]["formatted"],
         "x -> y\n"

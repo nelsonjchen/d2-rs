@@ -117,6 +117,7 @@ mod layout_resolver;
 mod layout_trace;
 mod lsp;
 mod mcp;
+mod motion_review;
 mod pptx_properties;
 mod video;
 use pptx_properties::pptx_document_properties;
@@ -526,6 +527,9 @@ fn extract_render_options(
 
 /// xmain.Opts.getEnv: an empty environment value leaves the flag default.
 fn go_env(name: &str) -> Option<String> {
+    if motion_review::hermetic() {
+        return None;
+    }
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
@@ -5715,7 +5719,8 @@ fn run_multiboard_document(
         )?;
         Ok(svg.unwrap_or_default())
     };
-    let svg_animation = output_format == ExportFormat::Svg && animate_interval.is_some();
+    let svg_animation = (output_format == ExportFormat::Svg && animate_interval.is_some())
+        || motion_review::active();
     // Animated SVG is one wrapper even when its frames come from multiple boards.
     if !svg_animation
         && (output_path == Some("-") || (output_path.is_none() && input_path == "-"))
@@ -6074,7 +6079,10 @@ fn run_multiboard_document(
                                 .is_ok_and(|board| source.compiler.step_tween(board).is_some())
                         }))
             }));
-    if (output_format == ExportFormat::Svg && animate_interval.is_some()) || sampled_gif {
+    if (output_format == ExportFormat::Svg && animate_interval.is_some())
+        || sampled_gif
+        || motion_review::active()
+    {
         let interval = animate_interval.unwrap_or(1000);
         let board_path = if animation_root_target.is_empty() {
             Vec::new()
@@ -6159,12 +6167,32 @@ fn run_multiboard_document(
         });
         // d2lib.samplePlannedTransitions uses the display cadence for every
         // export. The GIF encoder then fits those samples to centiseconds.
+        let review_graphs = motion_review::active().then(|| transition_graphs.clone());
         let diagram = d2_rs_render::sampled_display_target_tree(
             animation_root_target,
             &frames,
             transition_graphs,
             transitions,
         )?;
+        if let Some(graphs) = review_graphs {
+            // d2cli.runMotionReview hands the compiled timeline to d2lint.
+            let source = reuse_compiled_source(input, input_path, false)
+                .ok_or("motion review requires the compiled source")?;
+            let root_ast = parse(input_path, input, None).map;
+            let boards = motion_review::sources(
+                &source.compiler,
+                source.root,
+                Some(Shared::new(root_ast)),
+                input_path,
+                &graphs,
+            );
+            motion_review::capture(motion_review::Capture {
+                diagram,
+                interval_ms: animate_interval.filter(|ms| *ms > 0).unwrap_or(1000) as i64,
+                boards,
+            });
+            return Ok(Vec::new());
+        }
         let gif_routes = match transition_ms.filter(|_| sampled_gif) {
             Some(duration) => d2_rs_export::gif_layer_routes(&diagram, &board_path, duration)
                 .map_err(|error| error.to_string())?,
@@ -7400,7 +7428,9 @@ fn run_document_with_stdout(
         WATCH_COMPILE.with(|flag| flag.get()),
     ));
     let compile_started = std::time::Instant::now();
-    let input = if input_path == "-" {
+    let input = if let Some(bytes) = motion_review::input_override() {
+        bytes
+    } else if input_path == "-" {
         read_stdin()?
     } else {
         std::fs::read(&input_path).map_err(|error| {
@@ -7464,7 +7494,10 @@ fn run_document_with_stdout(
         let retain_children = target
             .as_deref()
             .is_none_or(|value| value == "*" || value.ends_with(".*"));
-        let animate_tweens = if !retain_children {
+        let animate_tweens = if motion_review::active() {
+            // runMotionReview sets AnimateTweens for every review.
+            Some(true)
+        } else if !retain_children {
             Some(false)
         } else if output_format == ExportFormat::Gif || output_format.is_video() {
             // d2cli.compile: GIF and video sample transitions. SVG follows the interval flag.
@@ -7785,6 +7818,7 @@ fn run_document_with_stdout(
                 && (!board_plan.all_targets.is_empty()
                     || recursive_subtree.is_some()
                     || matches!(output_format, ExportFormat::Pdf | ExportFormat::Pptx)
+                    || motion_review::active()
                     || (output_format == ExportFormat::Gif && animation_subtree.is_some())
                     || (output_format == ExportFormat::Svg
                         && animate_interval.is_some()
@@ -8968,7 +9002,7 @@ fn resolve_review_input(path: &str) -> String {
 }
 
 // d2cli.motionReviewArgs, then the watch/target/scale/stdout-format gates.
-// A successful compile stops: planStoryboard and d2lint.Motion are not ported.
+// lint runs d2lint.Motion; planStoryboard and renderStoryboard are not ported.
 fn run_motion_review(command: &str, args: &[String]) -> Result<Vec<u8>, CommandError> {
     let positionals = command_line::positional_arguments(args);
     let input = if command == "lint" {
@@ -9025,12 +9059,31 @@ fn run_motion_review(command: &str, args: &[String]) -> Result<Vec<u8>, CommandE
         .into());
     }
     let input_path = resolve_review_input(&input);
+    if command == "lint" {
+        return run_motion_lint(args, &input);
+    }
     let bytes = go_read_path(&input_path)?;
-    match collect_validation_errors(&input_path, &bytes, Default::default()).map(|(errors, _)| errors) {
-        Ok(errors) if errors.is_empty() => Err(format!(
-            "{command} playback review is not available until the animation timeline renderer is ported"
-        )
-        .into()),
+    match collect_validation_errors(&input_path, &bytes, Default::default())
+        .map(|(errors, _)| errors)
+    {
+        Ok(errors) if errors.is_empty() => {
+            let mut review_args = args.to_vec();
+            if positionals.len() == 2
+                && let Some(index) = review_args.iter().rposition(|arg| *arg == positionals[1])
+            {
+                review_args.remove(index);
+            }
+            let _input = motion_review::InputOverride::set(bytes);
+            let capture = motion_review_capture(&review_args, &input)?;
+            // planStoryboard's board limits; renderStoryboard is not ported.
+            d2_rs_render::target::motion_lint::storyboard_board_limits(
+                capture.as_ref().map(|capture| &capture.diagram),
+            )?;
+            Err(format!(
+                "{command} playback review is not available until the storyboard renderer is ported"
+            )
+            .into())
+        }
         Ok(errors) => Err(errors
             .iter()
             .map(|error| error.message.clone())
@@ -9039,6 +9092,124 @@ fn run_motion_review(command: &str, args: &[String]) -> Result<Vec<u8>, CommandE
             .into()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Compile the document as a playback export and return what d2lint.Motion
+/// reads: the sampled board tree, the board interval and the source facts.
+fn compile_motion_review(
+    document_args: &[String],
+) -> Result<Option<motion_review::Capture>, String> {
+    let scope = motion_review::Scope::enter();
+    let result = run_document(document_args);
+    let capture = scope.take();
+    drop(scope);
+    // runMotionReview returns the compile error itself; the document
+    // command's "failed to compile <path>: " context belongs to d2cli.compile.
+    result.map_err(
+        |error| match error.strip_prefix("err: failed to compile ") {
+            Some(rest) => rest
+                .split_once(": ")
+                .map_or(error.clone(), |(_, cause)| cause.to_owned()),
+            None => error,
+        },
+    )?;
+    Ok(capture)
+}
+
+// d2cli.runMotionReview for `d2 lint --motion`.
+fn run_motion_lint(args: &[String], input: &str) -> Result<Vec<u8>, CommandError> {
+    let Some(capture) = motion_review_capture(args, input)? else {
+        return Ok(Vec::new());
+    };
+    let findings = d2_rs_render::target::motion_lint::motion(
+        &capture.diagram,
+        &capture.boards,
+        capture.interval_ms,
+    )?;
+    if findings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut report = String::new();
+    for finding in &findings {
+        let path = if Path::new(&finding.path).is_absolute() {
+            human_path(Path::new(&finding.path))
+        } else {
+            finding.path.clone()
+        };
+        report.push_str(&format!(
+            "{path}:{}:{}  {}  [{}] {}\n",
+            finding.line, finding.column, finding.board, finding.code, finding.message
+        ));
+    }
+    write_stdout(report.as_bytes())?;
+    Err(CommandError::Exit {
+        context: "",
+        code: 1,
+        message: "motion lint reported warnings".to_owned(),
+    })
+}
+
+/// runMotionReview up to motionReviewInterval: compile `input` as a playback
+/// export and sample its timeline.
+fn motion_review_capture(
+    args: &[String],
+    input: &str,
+) -> Result<Option<motion_review::Capture>, CommandError> {
+    let mut document_args: Vec<String> = args
+        .iter()
+        .filter(|arg| *arg != "--motion" && !arg.starts_with("--motion="))
+        .cloned()
+        .collect();
+    if let Some(index) = document_args.iter().rposition(|arg| arg == input) {
+        document_args.remove(index);
+    }
+    document_args.push(input.to_owned());
+    document_args.push("-".to_owned());
+    if last_flag_value(args, "dark-theme").is_some() || go_env("D2_DARK_THEME").is_some() {
+        // main.go: the review compiles for PNG.
+        eprintln!(
+            "warn: --dark-theme cannot be used while exporting to another format other than .svg"
+        );
+    }
+    let without_flags = |names: &[&str]| {
+        let mut kept = Vec::new();
+        let mut rest = document_args.iter();
+        while let Some(arg) = rest.next() {
+            let flag = arg.strip_prefix("--").unwrap_or_default();
+            if names.contains(&flag) {
+                rest.next();
+            } else if !names.contains(&flag.split_once('=').map_or("", |(name, _)| name)) {
+                kept.push(arg.clone());
+            }
+        }
+        kept
+    };
+    // runMotionReview reads and compiles, then d2layoutfeatures.Check names
+    // an unknown layout, then motionReviewInterval rejects the flag. d2lib
+    // compileBoard resolves the layout only for a board with objects.
+    let negative_interval = last_flag_value(args, "animate-interval")
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|interval| interval < 0);
+    if let Some(layout) = last_flag_value(args, "layout")
+        && !BUNDLED_LAYOUTS
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(layout))
+    {
+        let capture = compile_motion_review(&without_flags(&["layout", "animate-interval"]))?;
+        if !capture
+            .is_some_and(|capture| d2_rs_render::target::motion_lint::has_objects(&capture.diagram))
+        {
+            return Err(format!(
+                "unknown built-in layout engine {}",
+                d2_rs_core::quote_go_bytes(layout.as_bytes())
+            )
+            .into());
+        }
+    }
+    if negative_interval {
+        compile_motion_review(&without_flags(&["animate-interval"]))?;
+    }
+    Ok(compile_motion_review(&document_args)?)
 }
 
 // d2cli/help.go layoutCmd, shortLayoutHelp, longLayoutHelp and

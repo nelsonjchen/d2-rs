@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 mod guide;
 mod input;
+mod motion;
 mod render;
 
 const MAX_LINE: usize = 16 << 20;
@@ -50,7 +51,13 @@ pub(super) fn run(args: &[String]) -> Result<Vec<u8>, CommandError> {
     let mut tools: Value =
         serde_json::from_str(include_str!("mcp/tools.json")).expect("valid MCP tool definitions");
     if !flags.no_ui {
-        tools[2]["_meta"] = json!({"ui":{"resourceUri":VIEWER_URI}});
+        // mcp.Tool marshals _meta first.
+        if let Some(render) = tools[3].as_object_mut() {
+            let mut ordered = serde_json::Map::new();
+            ordered.insert("_meta".to_owned(), json!({"ui":{"resourceUri":VIEWER_URI}}));
+            ordered.append(render);
+            *render = ordered;
+        }
     }
     let server = Arc::new(Server {
         ui: !flags.no_ui,
@@ -160,8 +167,58 @@ fn serve(server: Arc<Server>) -> io::Result<()> {
     result
 }
 
-fn write_response(out: &mut impl Write, response: Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, &response)?;
+fn write_response(out: &mut impl Write, mut response: Value) -> io::Result<()> {
+    // The Go SDK marshals result structs in field order: Meta first, the
+    // list-result cache fields, InitializeResult's fields, then
+    // CallToolResult's content, structuredContent and isError.
+    const RESULT_ORDER: [&str; 10] = [
+        "_meta",
+        "ttlMs",
+        "cacheScope",
+        "capabilities",
+        "instructions",
+        "protocolVersion",
+        "serverInfo",
+        "content",
+        "structuredContent",
+        "isError",
+    ];
+    if let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) {
+        let mut entries: Vec<(String, Value)> = std::mem::take(result).into_iter().collect();
+        entries.sort_by_key(|(key, _)| {
+            RESULT_ORDER
+                .iter()
+                .position(|known| known == key)
+                .unwrap_or(RESULT_ORDER.len())
+        });
+        result.extend(entries);
+    }
+    // encoding/json escapes HTML-significant characters and the JavaScript
+    // line separators; they only occur inside strings.
+    let escape = |json: String| {
+        let mut escaped = String::with_capacity(json.len());
+        for character in json.chars() {
+            match character {
+                '<' => escaped.push_str("\\u003c"),
+                '>' => escaped.push_str("\\u003e"),
+                '&' => escaped.push_str("\\u0026"),
+                '\u{2028}' => escaped.push_str("\\u2028"),
+                '\u{2029}' => escaped.push_str("\\u2029"),
+                other => escaped.push(other),
+            }
+        }
+        escaped
+    };
+    let mut encoded = escape(serde_json::to_string(&response)?);
+    // The request id is echoed as the client's raw JSON.
+    if let Some(id) = response.get("id").filter(|id| id.is_string()) {
+        let raw = serde_json::to_string(id)?;
+        let escaped = escape(raw.clone());
+        if raw != escaped {
+            encoded = encoded.replacen(&format!("\"id\":{escaped}"), &format!("\"id\":{raw}"), 1);
+        }
+    }
+    out.write_all(encoded.as_bytes())?;
     out.write_all(b"\n")?;
     out.flush()
 }
@@ -659,7 +716,7 @@ impl Session {
                     Err(error(-32602, "invalid params"))
                 }
                 "tools/list" => Ok(identify(
-                    json!({"tools":server.tools,"ttlMs":0,"cacheScope":"public"}),
+                    json!({"ttlMs":0,"cacheScope":"public","tools":server.tools}),
                     modern,
                 )),
                 "resources/list" => {
@@ -769,6 +826,8 @@ impl Server {
                     "guide" => guide::guide(args),
                     "check" => input::check(&self.files, args),
                     "render" => render::render(self, args),
+                    "storyboard" => motion::storyboard(self, args),
+                    "lint_motion" => motion::lint_motion(self, args),
                     _ => unreachable!("registered tool"),
                 }
             };
@@ -845,6 +904,14 @@ fn validate_args(args: &Value, schema: &Value) -> Result<(), String> {
             };
             return Err(format!(
                 "{prefix} validating /properties/{name}: type: {display} has type \"{actual}\", want \"{want}\""
+            ));
+        }
+        // jsonschema-go prints the instance as a big.Rat and the bound as %f.
+        if let (Some(minimum), Some(number)) = (shape["minimum"].as_f64(), value.as_i64())
+            && (number as f64) < minimum
+        {
+            return Err(format!(
+                "{prefix} validating /properties/{name}: minimum: {number}/1 is less than {minimum:.6}"
             ));
         }
         if let Some(options) = shape["enum"].as_array()
