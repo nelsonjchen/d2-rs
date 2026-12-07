@@ -1567,15 +1567,23 @@ fn layout_nested_grid_cells(
             // An ordinary included cell becomes a child of the extracted
             // empty-name root. Keep the actual local D2 names in that graph,
             // not just the hashed IDs. The outer graph retains public names.
-            if !graph.is_sequence_diagram(cell) {
+            //
+            // Those names are then already local: stripping the parent's
+            // prefix from them a second time would fold a descendant that
+            // repeats the parent's name (`x.x.x` under grid `x`) onto the
+            // cell itself and report a repeated identity that Go never sees.
+            let scope_name = if graph.is_sequence_diagram(cell) {
+                Some(parent.external_id.as_str())
+            } else {
                 let prefix = format!("{}.", parent.external_id);
                 for node in &mut projected.nodes {
                     if let Some(local) = node.external_id.strip_prefix(&prefix) {
                         node.external_id = local.to_owned();
                     }
                 }
-            }
-            rebase_routing_identities(&mut projected, Some(&parent.external_id))?;
+                None
+            };
+            rebase_routing_identities(&mut projected, scope_name)?;
         }
         // Resolve nested sequence diagrams before Dagre measures this cell.
         // LayoutNested extracts their contents first and presents each

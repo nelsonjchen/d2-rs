@@ -12,6 +12,9 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- A root-level `class:` now applies its direction and grid settings to the
+  diagram, and grids whose cells repeat the grid's own name (`x: {x: {x}}`)
+  lay out instead of failing with a repeated-ID error.
 - A later class or the object itself changing an object's shape now drops
   earlier sql-table shape options as in Go, and dotted `shape.<x>` keys on
   connections and arrowheads report Go's `"shape" must be the last part of

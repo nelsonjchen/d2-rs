@@ -840,7 +840,7 @@ fn grid_row_directed(compiler: &Compiler, node: IrNodeId) -> Option<bool> {
 }
 
 fn root_grid_count(compiler: &Compiler, root: IrNodeId, path: &[&str]) -> Option<usize> {
-    let value = property_number(compiler, root, path)?;
+    let value = property_number_inherited(compiler, root, path)?;
     (value.is_finite() && value >= 1.0)
         .then_some(value as usize)
         .filter(|value| *value > 0)
@@ -6263,20 +6263,20 @@ fn lower_graph_in_class_context(
     let mut labels = BTreeMap::new();
     let mut styles = BTreeMap::new();
     if let Some(direction) =
-        parse_direction(property_text(compiler, root, &["direction"]).as_deref())
+        parse_direction(property_text_inherited(compiler, root, &["direction"]).as_deref())
     {
         graph.direction = direction;
         graph.explicit_direction = Some(direction);
     }
     graph.root_grid_rows = root_grid_count(compiler, root, &["grid-rows"]);
     graph.root_grid_columns = root_grid_count(compiler, root, &["grid-columns"]);
-    graph.root_grid_row_directed = compiler
-        .arena
-        .map(root)
-        .and_then(|map| grid_rows_first_in_maps(compiler, &[map]));
-    graph.root_grid_gap = property_number(compiler, root, &["grid-gap"]);
-    graph.root_vertical_gap = property_number(compiler, root, &["vertical-gap"]);
-    graph.root_horizontal_gap = property_number(compiler, root, &["horizontal-gap"]);
+    // compileBoard compiles the root through compileMap, so a root-level
+    // `class` applies its class maps before the root's own fields
+    // (d2compiler/compile.go compileMap).
+    graph.root_grid_row_directed = grid_row_directed(compiler, root);
+    graph.root_grid_gap = property_number_inherited(compiler, root, &["grid-gap"]);
+    graph.root_vertical_gap = property_number_inherited(compiler, root, &["vertical-gap"]);
+    graph.root_horizontal_gap = property_number_inherited(compiler, root, &["horizontal-gap"]);
     graph.root_hierarchy =
         property_text(compiler, root, &["shape"]).as_deref() == Some("hierarchy");
     let root_shape =
