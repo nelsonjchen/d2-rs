@@ -112,3 +112,36 @@ n->sequence diagram{class:n}}}}\n";
     assert!(svg.contains("<path d=\"M 124 539 L 124 746\""));
     assert!(!svg.contains("<path d=\"M 124 539 L 124 816\""));
 }
+
+#[test]
+fn tala_grid_cells_route_at_the_layout_cursor() {
+    // d2grid.PlaceCells hands TALA's RouteEdges the cells at the layout
+    // cursor (d2grid/layout.go:34-56); fitContainer shifts them afterwards.
+    // c7 sits at y=91.33333333333333 there. Rebuilding that frame from the
+    // shifted box drops an ulp, and the router then leaves c7 a third of a
+    // pixel higher (210.333 instead of 210.666).
+    let source = "g: { grid-columns: 3; grid-gap: 20; c0: \"fraud 0\"; c2: \"queue 2\"; \
+c3: \"promo 3\\nsms\"; c4: \"promo 4\"; c5: \"users 5\"; c6: \"feature 6\"; c8: \"stream 8\" }\n\
+g.c7 -- g.c9\n";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .args(["--layout=tala", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert!(svg.contains("<path d=\"M 326 210.666 L 326 226.666\""));
+}

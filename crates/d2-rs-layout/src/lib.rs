@@ -3292,6 +3292,16 @@ fn route_direct_grid_edges_with_tala(
     projected.root_grid_columns = None;
     projected.root_sequence_diagram = false;
     projected.container_flags.fill(false);
+    // The router's graph is the extracted grid, whose AbsIDs (and so TALA's
+    // entity IDs, adapter.go:146-166) do not carry the grid's own path.
+    if let Some(scope) = scope.and_then(|id| graph.node(id)) {
+        rebase_routing_identities(&mut projected, Some(&scope.external_id)).map_err(|error| {
+            match error {
+                LayoutDispatchError::Tala(error) | LayoutDispatchError::Elk(error) => error,
+                other => CoreLayoutError::EngineValidation(other.to_string()),
+            }
+        })?;
+    }
     let projected_of = old_edges
         .iter()
         .enumerate()
