@@ -76,6 +76,7 @@ fn validate_with_copies(
         style_errors: HashMap::new(),
         connection_icon_style: false,
         active_class_maps: HashSet::new(),
+        pending_shape_options: Vec::new(),
         charge_copies: !compiler.graph_copies_accounted.get(),
         copies: Vec::new(),
         on_connection: false,
@@ -180,6 +181,7 @@ pub(super) fn validate_legend_attributes(
         style_errors: HashMap::new(),
         connection_icon_style: false,
         active_class_maps: HashSet::new(),
+        pending_shape_options: Vec::new(),
         charge_copies: !compiler.graph_copies_accounted.get(),
         copies: Vec::new(),
         on_connection: false,
@@ -212,11 +214,23 @@ struct ArrowheadValidation<'a> {
     // Go's beginClass keeps a class active until its complete compileMap
     // traversal returns, including invalid child maps inside that class.
     active_class_maps: HashSet<NodeId>,
+    // compileMapFields only collects shape options, from applied classes and
+    // then the object. compileMap checks them after every field. A class
+    // body leaves its options here for the object applying it.
+    pending_shape_options: Vec<ShapeOptions>,
     // compileReserved applies only to connections and arrowheads. Object
     // shapes share this function and must not take the composite rejection.
     on_connection: bool,
     edge_source: Option<usize>,
     connection_icon_style: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ShapeOptions {
+    /// The table map and its shape field.
+    Sql(NodeId, NodeId),
+    Image(NodeId),
+    Sequence(NodeId),
 }
 
 // Suspended compileMap visits retain their field cursor and the post-child
@@ -229,6 +243,7 @@ struct ScopeFrame {
     after_child: Option<(usize, NodeId)>,
     compile_edges: bool,
     unsupported_shape_options: Option<NodeId>,
+    shape_options: Vec<ShapeOptions>,
 }
 
 struct KeyFrame {
@@ -390,6 +405,14 @@ impl ArrowheadValidation<'_> {
             .last_primary_key(field)
             .map(ast::Child::Key)
             .or_else(|| self.compiler.arena.last_ref(field).and_then(|r| r.ast()))
+    }
+
+    // Go c.errorf(f.LastRef().AST(), ...): the key-path string of the field's
+    // last reference, not the start of the key that set it.
+    fn last_ref_error(&mut self, field: NodeId, message: impl Into<String>) {
+        if let Some(node) = self.compiler.arena.last_ref(field).and_then(|r| r.ast()) {
+            self.errors.push(error(&node, message));
+        }
     }
 
     fn field_error(&mut self, field: NodeId, message: impl Into<String>) {
@@ -583,7 +606,21 @@ impl ArrowheadValidation<'_> {
                 let map = frame.map;
                 let compile_edges = frame.compile_edges;
                 let unsupported_shape_options = frame.unsupported_shape_options;
+                let shape_options = std::mem::take(&mut frame.shape_options);
                 frames.pop();
+                for options in shape_options {
+                    match options {
+                        ShapeOptions::Sql(table, field) => {
+                            self.validate_sql_shape_options(table, field)
+                        }
+                        ShapeOptions::Image(map) => {
+                            self.validate_image_shape_options(map, board_root)
+                        }
+                        ShapeOptions::Sequence(map) => {
+                            self.validate_sequence_shape_options(map, board_root)
+                        }
+                    }
+                }
                 if let Some(field) = unsupported_shape_options {
                     if let Some(node) = self.dotted_shape_key(field) {
                         self.errors
@@ -656,7 +693,9 @@ impl ArrowheadValidation<'_> {
         // Source compileMap applies classes before direct fields, even if
         // a later direct style overrides an invalid class value. Unused
         // definition maps are not live objects and are never validated here.
+        let mut shape_options = Vec::new();
         if apply_classes {
+            let outer = std::mem::take(&mut self.pending_shape_options);
             for event in self.class_applications(map, board_root, false) {
                 match event {
                     ClassApplication::Map {
@@ -669,8 +708,13 @@ impl ArrowheadValidation<'_> {
                     ClassApplication::Error(error) => self.errors.push(error),
                 }
             }
+            shape_options = std::mem::replace(&mut self.pending_shape_options, outer);
         }
+        let inherited = self.pending_shape_options.len();
         let unsupported_shape_options = self.object_shape(map, board_root);
+        if !self.active_class_maps.contains(&map) {
+            shape_options.extend(self.pending_shape_options.drain(inherited..));
+        }
         let shape = self.object_shape_value(map, board_root);
         Some(ScopeFrame {
             map,
@@ -680,6 +724,7 @@ impl ArrowheadValidation<'_> {
             after_child: None,
             compile_edges,
             unsupported_shape_options,
+            shape_options,
         })
     }
 
@@ -950,7 +995,7 @@ impl ArrowheadValidation<'_> {
                 // compileArrowhead rejects the annotation keyword before the
                 // reserved-keyword arm. An arrowhead is a mark on the connection.
                 if name == "annotation" {
-                    self.field_error(
+                    self.last_ref_error(
                         field,
                         "an arrowhead cannot be annotated; annotate its connection",
                     );
@@ -982,7 +1027,7 @@ impl ArrowheadValidation<'_> {
             return;
         }
         if name == "elk-layer-constraint" {
-            self.key_error(field, "elk-layer-constraint can only be set on shapes");
+            self.last_ref_error(field, "elk-layer-constraint can only be set on shapes");
             return;
         }
         if self.reserved_value_boundary(field, name) {
@@ -1370,7 +1415,8 @@ impl ArrowheadValidation<'_> {
                 // The scalar is still the shape. Options are a composite on
                 // that field; skipping the scalar leaves columns as rectangles.
                 self.object_style_field(field, "shape");
-                self.validate_sql_shape_options(map, field);
+                self.pending_shape_options
+                    .push(ShapeOptions::Sql(map, field));
                 return None;
             }
             if self.shape_composite_kind(field) == Some("map") {
@@ -1381,7 +1427,7 @@ impl ArrowheadValidation<'_> {
                         self.object_style_field(field, "shape");
                     }
                     if !in_class {
-                        self.validate_image_shape_options(map, board_root);
+                        self.pending_shape_options.push(ShapeOptions::Image(map));
                     }
                     return None;
                 }
@@ -1393,7 +1439,7 @@ impl ArrowheadValidation<'_> {
                         self.object_style_field(field, "shape");
                     }
                     if !in_class {
-                        self.validate_sequence_shape_options(map, board_root);
+                        self.pending_shape_options.push(ShapeOptions::Sequence(map));
                     }
                     return None;
                 }
@@ -1412,8 +1458,8 @@ impl ArrowheadValidation<'_> {
             self.object_style_field(field, "shape");
         }
         if !in_class {
-            self.validate_image_shape_options(map, board_root);
-            self.validate_sequence_shape_options(map, board_root);
+            self.pending_shape_options.push(ShapeOptions::Image(map));
+            self.pending_shape_options.push(ShapeOptions::Sequence(map));
         }
         None
     }
@@ -1777,11 +1823,11 @@ impl ArrowheadValidation<'_> {
         if name == "elk-layer-constraint" {
             let parent = self.compiler.arena.parent_map(field).unwrap();
             if !self.compiler.arena.board_kind(parent).is_empty() {
-                self.key_error(field, "elk-layer-constraint can only be set on shapes");
+                self.last_ref_error(field, "elk-layer-constraint can only be set on shapes");
             } else if self.compiler.arena.primary(field).is_none()
                 || matches!(self.compiler.arena.node(field), Node::Field(f) if f.composite.is_some())
             {
-                self.key_error(field, "elk-layer-constraint expects first, last or none");
+                self.last_ref_error(field, "elk-layer-constraint expects first, last or none");
             } else if let Some(primary) = self.compiler.arena.primary(field) {
                 let Node::Scalar(s) = self.compiler.arena.node(primary) else {
                     unreachable!()
@@ -2389,7 +2435,7 @@ impl ArrowheadValidation<'_> {
 
     fn validate_annotation_style(&mut self, field: NodeId) {
         let Some(map) = self.compiler.arena.map(field) else {
-            self.field_error(
+            self.last_ref_error(
                 field,
                 "\"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.stroke: red\"",
             );
@@ -2397,7 +2443,7 @@ impl ArrowheadValidation<'_> {
         };
         let fields = self.fields(map);
         if fields.is_empty() {
-            self.field_error(
+            self.last_ref_error(
                 field,
                 "\"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.stroke: red\"",
             );
@@ -2405,14 +2451,14 @@ impl ArrowheadValidation<'_> {
         }
         for style in fields {
             let Some(name) = self.field_keyword(style) else {
-                self.field_error(
+                self.last_ref_error(
                     style,
                     "an annotation can only style its \"stroke\", the color of the pen, and its \"font-color\", the color of the text alone",
                 );
                 continue;
             };
             if name != "stroke" && name != "font-color" {
-                self.field_error(
+                self.last_ref_error(
                     style,
                     "an annotation can only style its \"stroke\", the color of the pen, and its \"font-color\", the color of the text alone",
                 );
@@ -3078,6 +3124,157 @@ mod tests {
                     .map(|error| error.message.as_str())
                     .collect::<Vec<_>>(),
                 *expected,
+                "{source}"
+            );
+        }
+    }
+    // d2ir matchesCanonicalFilterValue (d2ir/compile.go:2409-2437): shape and
+    // constraint filters compare canonical names, so case and the deprecated
+    // underscore spellings match in either direction.
+    #[test]
+    fn shape_and_constraint_filters_match_canonical_names() {
+        let cases: &[(&str, bool)] = &[
+            (
+                "a.shape: sql-table\n*: {&shape: SQL_TABLE; style.opacity: 5}\n",
+                true,
+            ),
+            (
+                "a.shape: sql_table\n*: {&shape: sql-table; style.opacity: 5}\n",
+                true,
+            ),
+            (
+                "a.shape: Stored_Data\n*: {&shape: stored-*; style.opacity: 5}\n",
+                true,
+            ),
+            ("a\n*: {&shape: RECTANGLE; style.opacity: 5}\n", true),
+            (
+                "a.shape: circle\n*: {&shape: sql_table; style.opacity: 5}\n",
+                false,
+            ),
+            (
+                "a.label: SQL_TABLE\n*: {&label: sql-table; style.opacity: 5}\n",
+                false,
+            ),
+            (
+                "t: {shape: sql-table; c: int {constraint: primary_key}}\nt.*: {&constraint: primary-key; style.opacity: 5}\n",
+                true,
+            ),
+            (
+                "t: {shape: sql-table; c: int {constraint: [unique; foreign-key]}}\nt.*: {&constraint: foreign_key; style.opacity: 5}\n",
+                true,
+            ),
+            (
+                "t: {shape: sql-table; c: int {constraint: Primary_Key}}\nt.*: {&constraint: primary-key; style.opacity: 5}\n",
+                false,
+            ),
+        ];
+        for (source, matched) in cases {
+            let messages: Vec<String> = diagnostics(source)
+                .iter()
+                .map(|error| error.message.clone())
+                .collect();
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|message| message.contains("\"opacity\"")),
+                *matched,
+                "{source:?}: {messages:?}"
+            );
+        }
+    }
+    // c.errorf(f.LastRef().AST(), ...) points at the keyword's own string in
+    // a dotted key: d2compiler/compile.go:927-931, 1701 and annotation.go:112.
+    #[test]
+    fn last_reference_errors_point_at_the_keyword_string() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "c.elk-layer-constraint: {x}\n",
+                "validation.d2:1:3: elk-layer-constraint expects first, last or none",
+            ),
+            (
+                "a -> b: {\n  target-arrowhead.annotation: no\n}\n",
+                "validation.d2:2:20: an arrowhead cannot be annotated; annotate its connection",
+            ),
+            (
+                "b.annotation.style\n",
+                "validation.d2:1:14: \"style\" expected to be set to a map of key-values, or contain an additional keyword like \"style.stroke: red\"",
+            ),
+            (
+                "a -> b: hi {\n  annotation: note\n  annotation.style.fill: red\n}\n",
+                "validation.d2:3:20: an annotation can only style its \"stroke\", the color of the pen, and its \"font-color\", the color of the text alone",
+            ),
+        ];
+        for (source, expected) in cases {
+            let messages: Vec<String> = diagnostics(source)
+                .iter()
+                .map(|error| error.message.clone())
+                .collect();
+            assert!(
+                messages.iter().any(|message| message == expected),
+                "{source:?}: {messages:?}"
+            );
+        }
+    }
+    // compileMap checks shape options after compileMapFields and before the
+    // map's edges: d2compiler/compile.go:633-665.
+    #[test]
+    fn shape_option_errors_follow_the_objects_field_errors() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "x: {\n  shape: sql-table {bogus: 1}\n  style.opacity: 5\n}\n",
+                &[
+                    "OP(3:18)",
+                    "validation.d2:2:21: unknown sql-table shape option \"bogus\"",
+                ],
+            ),
+            (
+                "x: {\n  shape: image {bogus: 1}\n  icon: https://a.b/c.png\n  style.opacity: 5\n}\n",
+                &[
+                    "OP(4:18)",
+                    "validation.d2:2:17: unknown image shape option \"bogus\"",
+                ],
+            ),
+            (
+                "x: {\n  shape: sequence-diagram {bogus: 1}\n  a: {style.opacity: 5}\n  a -> b: {style.opacity: 6}\n}\n",
+                &[
+                    "OP(3:22)",
+                    "validation.d2:2:28: unknown sequence diagram shape option \"bogus\" (available: numbered, mirrored)",
+                    "OP(4:27)",
+                ],
+            ),
+            (
+                "x: {\n  shape: sql-table {bogus: 1}\n  a: int {b}\n}\n",
+                &[
+                    "validation.d2:3:11: sql-table columns cannot have children",
+                    "validation.d2:2:21: unknown sql-table shape option \"bogus\"",
+                ],
+            ),
+            (
+                "classes: {\n  c: {\n    shape: sql-table {bogus: 1}\n    style.opacity: 5\n  }\n}\nx: {\n  class: c\n  style.stroke-width: 99\n}\n",
+                &[
+                    "OP(4:20)",
+                    "validation.d2:9:23: expected \"stroke-width\" to be a number between 0 and 15",
+                    "validation.d2:3:23: unknown sql-table shape option \"bogus\"",
+                ],
+            ),
+        ];
+        for (source, expected) in cases {
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|message| match message.strip_prefix("OP(") {
+                    Some(position) => format!(
+                        "validation.d2:{}: expected \"opacity\" to be a number between 0.0 and 1.0",
+                        position.trim_end_matches(')')
+                    ),
+                    None => (*message).to_owned(),
+                })
+                .collect();
+            assert_eq!(
+                diagnostics(source)
+                    .iter()
+                    .map(|error| error.message.clone())
+                    .collect::<Vec<_>>(),
+                expected,
                 "{source}"
             );
         }

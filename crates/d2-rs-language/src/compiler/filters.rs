@@ -230,7 +230,7 @@ impl Compiler {
         }
         if !fields.is_empty() {
             for f in fields {
-                let matches = self.filter_field_matches(f, &filter);
+                let matches = self.filter_field_matches(f, &filter, FilterCanon::of(&last));
                 if endpoint == matches {
                     return matches;
                 }
@@ -257,7 +257,7 @@ impl Compiler {
             _ => None,
         };
         if let Some(default) = default {
-            return matches_filter_value(Some(default), &filter);
+            return FilterCanon::of(&last).matches(Some(default), &filter);
         }
         if last == b"label" {
             return self.filter_label_matches(owner, &filter);
@@ -393,7 +393,12 @@ impl Compiler {
         }
     }
     /// Go globFilter.matches.
-    fn filter_field_matches(&mut self, field: NodeId, filter: &FilterValue) -> bool {
+    fn filter_field_matches(
+        &mut self,
+        field: NodeId,
+        filter: &FilterValue,
+        canon: FilterCanon,
+    ) -> bool {
         let Node::Field(f) = self.arena.node(field) else {
             unreachable!()
         };
@@ -403,7 +408,7 @@ impl Compiler {
         if let Some(primary) = self.arena.primary(field) {
             let (value, resolved) = self.filter_value(primary, false);
             let bytes = value.map(|v| v.value.scalar_bytes());
-            if matches_filter_value(bytes.as_deref(), filter) {
+            if canon.matches(bytes.as_deref(), filter) {
                 return true;
             }
             if let Some(resolved) = resolved {
@@ -421,10 +426,15 @@ impl Compiler {
                 array = Some(resolved);
             }
         }
-        array.is_some_and(|array| self.filter_array_matches(array, filter))
+        array.is_some_and(|array| self.filter_array_matches(array, filter, canon))
     }
     /// Go globFilter.arrayMatches.
-    fn filter_array_matches(&mut self, array: NodeId, filter: &FilterValue) -> bool {
+    fn filter_array_matches(
+        &mut self,
+        array: NodeId,
+        filter: &FilterValue,
+        canon: FilterCanon,
+    ) -> bool {
         let Node::Array(a) = self.arena.node(array) else {
             unreachable!()
         };
@@ -439,7 +449,7 @@ impl Compiler {
             let original = s.value.clone();
             let (value, nested) = self.filter_value(v, false);
             let bytes = value.map(|v| v.value.scalar_bytes());
-            if matches_filter_value(bytes.as_deref(), filter) {
+            if canon.matches(bytes.as_deref(), filter) {
                 return true;
             }
             if let Some(nested) = nested {
@@ -462,7 +472,7 @@ impl Compiler {
                 if !self.reserve_variable(original.unbox().as_ref(), units) {
                     return false;
                 }
-                if self.filter_array_matches(nested, filter) {
+                if self.filter_array_matches(nested, filter, canon) {
                     return true;
                 }
             }
@@ -477,6 +487,72 @@ impl Compiler {
 pub(super) struct FilterValue {
     pub value: ast::ScalarBox,
     pub glob: Option<std::rc::Rc<super::filter_variables::InterpolatedGlobPattern>>,
+}
+
+/// The match function Go globFilter picks by the filter key: shape and
+/// constraint compare the way the compiler resolves those names
+/// (d2ir matchesShapeFilterValue, matchesConstraintFilterValue).
+#[derive(Clone, Copy)]
+enum FilterCanon {
+    Plain,
+    Shape,
+    Constraint,
+}
+
+impl FilterCanon {
+    fn of(key: &[u8]) -> Self {
+        match key {
+            b"shape" => Self::Shape,
+            b"constraint" => Self::Constraint,
+            _ => Self::Plain,
+        }
+    }
+
+    /// d2target.CanonicalShape and CanonicalSQLConstraint.
+    fn canonicalize(self, value: &[u8]) -> Vec<u8> {
+        let replace = |text: Vec<u8>, replacement: fn(&str) -> Option<&'static str>| {
+            match std::str::from_utf8(&text).ok().and_then(replacement) {
+                Some(canonical) => canonical.as_bytes().to_vec(),
+                None => text,
+            }
+        };
+        match self {
+            Self::Plain => value.to_vec(),
+            Self::Shape => replace(
+                d2_rs_core::ir::go_lowercase(value),
+                super::graph::deprecated_shape_replacement,
+            ),
+            Self::Constraint => replace(
+                value.to_vec(),
+                super::graph::deprecated_constraint_replacement,
+            ),
+        }
+    }
+
+    /// Go matchesCanonicalFilterValue: the written value, then its canonical
+    /// name, then (for a literal operand) the operand's canonical name.
+    fn matches(self, value: Option<&[u8]>, filter: &FilterValue) -> bool {
+        if matches!(self, Self::Plain) {
+            return matches_filter_value(value, filter);
+        }
+        let Some(value) = value else {
+            return false;
+        };
+        if matches_filter_value(Some(value), filter) {
+            return true;
+        }
+        let canonical = self.canonicalize(value);
+        if matches_filter_value(Some(&canonical), filter) {
+            return true;
+        }
+        let pattern = filter.glob.is_some()
+            || filter
+                .value
+                .unquoted_string
+                .as_ref()
+                .is_some_and(|text| text.read().pattern.is_some());
+        !pattern && self.canonicalize(&filter.value.scalar_bytes()) == canonical
+    }
 }
 
 /// Go matchesFilterValue.

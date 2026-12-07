@@ -12,6 +12,11 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- Compiler diagnostics follow Go more closely: no warnings alongside IR
+  errors, no deprecation warnings for maps Go never compiles (vars, unused
+  classes, nulled objects), shape-option errors in Go's order, keyword error
+  columns in dotted keys, and `&shape`/`&constraint` glob filters match
+  canonical names (`SQL_TABLE` matches `sql-table`).
 - Markdown labels follow goldmark on nested lists, quotes, setext headings,
   ordered-list starts, image alt text and raw HTML sizing; head-only HTML
   elements error as in Go; a quoted list no longer hangs. Code blocks lex

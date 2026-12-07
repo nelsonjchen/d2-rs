@@ -348,7 +348,13 @@ fn compile_ir_checked(
             c.warn_overwritten_styles(&entry, root);
         }
     }
-    c.collect_source_warnings(root);
+    // d2compiler.Compile returns a d2ir.Compile error before emitWarnings, so
+    // the deprecations d2ir reported on the way are never printed.
+    if c.errors.is_empty() {
+        c.collect_source_warnings(root);
+    } else {
+        c.warnings.clear();
+    }
     Ok((c, root))
 }
 impl Compiler {

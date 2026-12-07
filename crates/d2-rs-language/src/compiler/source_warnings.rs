@@ -7,7 +7,7 @@ use d2_rs_core::{
     ast::{self, Node},
     ir::{Node as IrNode, NodeId},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceWarning {
@@ -42,11 +42,28 @@ impl Compiler {
         }
         let shapes = std::mem::take(&mut self.warning_shape_fields);
         let constraints = std::mem::take(&mut self.warning_constraint_fields);
+        // compileField never descends into vars or classes; whether a class
+        // is applied is only known to the full walk.
+        let mut uncompiled = HashSet::new();
+        let mut members = HashMap::new();
+        for field in shapes.iter().chain(&constraints) {
+            match indexed_field_compiled(self, *field, &mut members) {
+                None => {
+                    self.collect_source_warnings_walk(root);
+                    return;
+                }
+                Some(false) => {
+                    uncompiled.insert(*field);
+                }
+                Some(true) => {}
+            }
+        }
         let saw_link = self.saw_link_field;
         let mut found = Vec::new();
         let mut skipped = HashMap::new();
         for field in shapes {
-            if compile_reserved_skips_shape_warning(self, field)
+            if uncompiled.contains(&field)
+                || compile_reserved_skips_shape_warning(self, field)
                 || super::sequence_diagrams::warning_skipped(self, field, &mut skipped)
             {
                 continue;
@@ -56,7 +73,8 @@ impl Compiler {
             }
         }
         for field in constraints {
-            if !ancestor_is_sql_table(self, field)
+            if uncompiled.contains(&field)
+                || !ancestor_is_sql_table(self, field)
                 || super::sequence_diagrams::warning_skipped(self, field, &mut skipped)
             {
                 continue;
@@ -123,6 +141,15 @@ impl Compiler {
     }
 }
 
+/// Visits the maps d2compiler compiles. compileField returns at `vars` and
+/// `classes` (compile.go:893-920): a class map is compiled only where an
+/// object or edge applies it (compileMapFields, compileEdgeMap), and of the
+/// variables only a board's `vars.d2-legend` (compileLegend). The map of a
+/// keyword field is never an object: compileReserved and compileStyle read
+/// it, and only an edge's arrowheads compile reserved fields of their own
+/// (compileArrowheads). Two graph errors also end the descent: a child of an
+/// sql-table column or class field (compile.go:954-962) and a non-keyword
+/// key of an edge map (compileEdgeMap).
 fn walk_map(
     compiler: &Compiler,
     root: NodeId,
@@ -131,15 +158,61 @@ fn walk_map(
 ) {
     // Explicit stack: a dotted path of several thousand segments is one map
     // per segment, and a recursive walk overflows the compile thread.
-    let mut pending = vec![root];
-    while let Some(map) = pending.pop() {
+    // Each entry carries the board whose classes apply to the map.
+    let mut pending = vec![Visit {
+        map: root,
+        board: root,
+        children: true,
+        edge: false,
+    }];
+    let mut applied_classes = HashSet::new();
+    while let Some(Visit {
+        map,
+        board,
+        children: compiles_children,
+        edge,
+    }) = pending.pop()
+    {
         let IrNode::Map(node) = compiler.arena.node(map) else {
             continue;
         };
         let fields = node.fields.clone().unwrap_or_default();
         let edges = node.edges.clone().unwrap_or_default();
         let mut children = Vec::new();
+        for class in graph::class_maps_at_root(compiler, map, board).iter() {
+            if applied_classes.insert(*class) {
+                children.push(Visit {
+                    map: *class,
+                    board,
+                    children: compiles_children,
+                    edge,
+                });
+            }
+        }
+        // compileField reads the shape of the object that owns the parent map.
+        let grandchildren = !map_is_table_or_class(compiler, map);
         for field in fields {
+            match field_name(compiler, field).and_then(super::keyword) {
+                Some("classes") => continue,
+                Some("vars") => {
+                    if map == board
+                        && let Some(legend) = compiler
+                            .arena
+                            .map(field)
+                            .and_then(|vars| compiler.graph_field(vars, &["d2-legend"]))
+                            .and_then(|legend| compiler.arena.map(legend))
+                    {
+                        children.push(Visit {
+                            map: legend,
+                            board,
+                            children: true,
+                            edge: false,
+                        });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if field_name(compiler, field).is_some_and(|name| super::keyword(name) == Some("shape"))
                 && !compile_reserved_skips_shape_warning(compiler, field)
                 && !super::sequence_diagrams::warning_skipped(compiler, field, skipped)
@@ -155,13 +228,55 @@ fn walk_map(
             {
                 found.extend(constraint_warnings(compiler, field));
             }
-            if let Some(child) = compiler.arena.map(field) {
-                children.push(child);
+            let Some(child) = compiler.arena.map(field) else {
+                continue;
+            };
+            if map == board
+                && matches!(
+                    field_name(compiler, field).and_then(super::keyword),
+                    Some("layers" | "scenarios" | "steps")
+                )
+            {
+                let IrNode::Map(boards) = compiler.arena.node(child) else {
+                    continue;
+                };
+                for nested in boards.fields.as_deref().unwrap_or_default() {
+                    if let Some(nested) = compiler.arena.map(*nested) {
+                        children.push(Visit {
+                            map: nested,
+                            board: nested,
+                            children: true,
+                            edge: false,
+                        });
+                    }
+                }
+                continue;
+            }
+            match field_name(compiler, field).and_then(super::keyword) {
+                None if compiles_children => children.push(Visit {
+                    map: child,
+                    board,
+                    children: grandchildren,
+                    edge: false,
+                }),
+                Some("source-arrowhead" | "target-arrowhead") if edge => children.push(Visit {
+                    map: child,
+                    board,
+                    children: false,
+                    edge: false,
+                }),
+                _ => {}
             }
         }
         for edge in edges {
             if let Some(child) = compiler.arena.map(edge) {
-                children.push(child);
+                // Edge map keys must be reserved keywords.
+                children.push(Visit {
+                    map: child,
+                    board,
+                    children: false,
+                    edge: true,
+                });
             }
         }
         // Reverse so the next pop continues in source order. The caller sorts
@@ -169,6 +284,125 @@ fn walk_map(
         pending.extend(children.into_iter().rev());
     }
 }
+
+struct Visit {
+    map: NodeId,
+    /// The board whose classes apply.
+    board: NodeId,
+    /// Whether d2compiler compiles the map's non-keyword fields.
+    children: bool,
+    /// An edge's own map, whose arrowheads are compiled.
+    edge: bool,
+}
+
+fn map_is_table_or_class(compiler: &Compiler, map: NodeId) -> bool {
+    compiler
+        .graph_field(map, &["shape"])
+        .and_then(|shape| compiler.arena.primary(shape))
+        .is_some_and(|primary| match compiler.arena.node(primary) {
+            IrNode::Scalar(scalar) => matches!(
+                graph::canonical_internal_shape(&scalar.value.scalar_bytes()).as_slice(),
+                b"sql_table" | b"class"
+            ),
+            _ => false,
+        })
+}
+
+/// The indexed counterpart of walk_map for one reserved field: whether
+/// d2compiler compiles the map that holds it. None defers to the walk.
+/// A field recorded before its object was deleted is not compiled either.
+fn indexed_field_compiled(
+    compiler: &Compiler,
+    field: NodeId,
+    members: &mut HashMap<NodeId, HashSet<NodeId>>,
+) -> Option<bool> {
+    let mut attached = |map: NodeId, child: NodeId| {
+        members
+            .entry(map)
+            .or_insert_with(|| match compiler.arena.node(map) {
+                IrNode::Map(node) => node
+                    .fields
+                    .iter()
+                    .flatten()
+                    .chain(node.edges.iter().flatten())
+                    .copied()
+                    .collect(),
+                _ => HashSet::new(),
+            })
+            .contains(&child)
+    };
+    let board_keyword = |id: NodeId| {
+        matches!(
+            field_name(compiler, id).and_then(super::keyword),
+            Some("layers" | "scenarios" | "steps")
+        )
+    };
+    let mut map = compiler.arena.parent(field)?;
+    if !attached(map, field) {
+        return Some(false);
+    }
+    loop {
+        let Some(owner) = compiler.arena.parent(map) else {
+            return Some(true);
+        };
+        if matches!(compiler.arena.node(owner), IrNode::Edge(_)) {
+            if compiler.arena.map(owner) != Some(map) {
+                return Some(false);
+            }
+            map = compiler.arena.parent(owner)?;
+            if !attached(map, owner) {
+                return Some(false);
+            }
+            continue;
+        }
+        let Some(container) = compiler.arena.parent(owner) else {
+            // The synthetic field above the root map.
+            return Some(true);
+        };
+        if compiler.arena.map(owner) != Some(map) || !attached(container, owner) {
+            return Some(false);
+        }
+        match field_name(compiler, owner).and_then(super::keyword) {
+            Some("vars" | "classes") => return None,
+            Some(keyword) => {
+                let holder = compiler.arena.parent(container)?;
+                match compiler.arena.node(holder) {
+                    IrNode::Edge(_)
+                        if matches!(keyword, "source-arrowhead" | "target-arrowhead") => {}
+                    // vars.d2-legend is the walk's to judge.
+                    IrNode::Field(_)
+                        if field_name(compiler, holder).and_then(super::keyword)
+                            == Some("vars") =>
+                    {
+                        return None;
+                    }
+                    _ => return Some(false),
+                }
+            }
+            None => {
+                let Some(holder) = compiler.arena.parent(container) else {
+                    return Some(true);
+                };
+                match compiler.arena.node(holder) {
+                    // Edge map keys must be reserved keywords.
+                    IrNode::Edge(_) => return Some(false),
+                    IrNode::Field(_) if board_keyword(holder) => return Some(true),
+                    IrNode::Field(_) => {
+                        if let Some(above) = compiler.arena.parent(holder)
+                            && map_is_table_or_class(compiler, above)
+                            && !compiler.arena.parent(above).is_some_and(board_keyword)
+                        {
+                            return Some(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        map = container;
+    }
+}
+
 fn board_link_findings(compiler: &Compiler, root: NodeId) -> Vec<SourceWarning> {
     graph::board_link_warnings(compiler, root)
         .into_iter()
@@ -340,4 +574,153 @@ fn field_shape_text(compiler: &Compiler, field: NodeId) -> Option<String> {
         return Some(scalar.value.scalar_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{compiler::compile_ir, parse};
+    use d2_rs_core::ast::Shared;
+
+    fn warnings(source: &str) -> Vec<(i64, String)> {
+        let parsed = parse("warnings.d2", source.as_bytes(), None);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let (compiler, _) = compile_ir(Shared::new(parsed.map)).expect("translated IR");
+        compiler
+            .warnings
+            .iter()
+            .map(|warning| (warning.range.start.line + 1, warning.code.clone()))
+            .collect()
+    }
+
+    // compileField returns at vars and classes: d2compiler/compile.go:893-920.
+    #[test]
+    fn uncompiled_vars_and_unapplied_classes_do_not_warn() {
+        assert!(
+            warnings("vars: {\n  x: {\n    shape: sequence_diagram\n  }\n}\na -> b\n").is_empty()
+        );
+        assert!(
+            warnings(
+                "vars: {\n  x: {\n    shape: sql_table\n    a: {constraint: primary_key}\n  }\n}\n"
+            )
+            .is_empty()
+        );
+        assert!(warnings("classes: {\n  x: {\n    shape: sql_table\n  }\n}\na -> b\n").is_empty());
+        assert!(warnings("a: {\n  vars: {\n    x: {shape: stored_data}\n  }\n}\n").is_empty());
+    }
+
+    #[test]
+    fn spread_variables_applied_classes_and_legends_warn() {
+        let shape = |line| vec![(line, "deprecated-shape-name".to_owned())];
+        assert_eq!(
+            warnings("vars: {\n  x: {\n    shape: sql_table\n  }\n}\na: {\n  ...${x}\n}\n"),
+            shape(3)
+        );
+        assert_eq!(
+            warnings("classes: {\n  x: {\n    shape: sql_table\n  }\n}\na.class: x\nb.class: x\n"),
+            shape(3)
+        );
+        assert_eq!(
+            warnings("classes: {\n  x: {\n    shape: sql_table\n  }\n}\na -> b: {class: x}\n"),
+            shape(3)
+        );
+        assert_eq!(
+            warnings(
+                "classes: {\n  x: {\n    shape: sql_table\n  }\n}\nlayers: {\n  l: {\n    a.class: x\n  }\n}\n"
+            ),
+            shape(3)
+        );
+        assert_eq!(
+            warnings("vars: {\n  d2-legend: {\n    a: {shape: stored_data}\n  }\n}\nb\n"),
+            shape(3)
+        );
+    }
+
+    // d2ir warnDeprecatedFilter.
+    #[test]
+    fn deprecated_filter_operands_warn_once() {
+        assert_eq!(
+            warnings("*: {\n  &shape: sql_table\n  style.fill: red\n}\na.shape: sql-table\nb\n"),
+            vec![(2, "deprecated-shape-name".to_owned())]
+        );
+        assert_eq!(
+            warnings("*: {\n  !&shape: Stored_Data\n  style.fill: red\n}\na\n"),
+            vec![(2, "deprecated-shape-name".to_owned())]
+        );
+        assert_eq!(
+            warnings(
+                "t: {\n  shape: sql-table\n  *: {\n    &constraint: primary_key\n    style.font-color: red\n  }\n  a: int {constraint: primary-key}\n}\n"
+            ),
+            vec![(4, "deprecated-constraint-name".to_owned())]
+        );
+        assert!(warnings("*: {\n  &shape: sql_*\n  style.fill: red\n}\na\n").is_empty());
+        assert!(warnings("*: {\n  &label: sql_table\n  style.fill: red\n}\na\n").is_empty());
+    }
+
+    // Graph errors that end compileField or compileEdgeMap before the map.
+    #[test]
+    fn maps_behind_graph_errors_do_not_warn() {
+        let shape = |line| (line, "deprecated-shape-name".to_owned());
+        assert_eq!(
+            warnings("x: {\n  shape: sql_table\n  a: int {\n    b: {shape: stored_data}\n  }\n}\n"),
+            vec![shape(2)]
+        );
+        assert_eq!(
+            warnings(
+                "shape: sql_table\nt: {\n  shape: sql_table\n  id: int {shape: stored_data}\n}\n"
+            ),
+            vec![shape(1), shape(3)]
+        );
+        assert_eq!(
+            warnings("a -> b: {\n  data: {\n    shape: sql_table\n  }\n}\nc.shape: stored_data\n"),
+            vec![shape(6)]
+        );
+        // The same shapes through the walk.
+        assert_eq!(
+            warnings(
+                "gone\ngone: null\nx: {\n  shape: sql_table\n  a: int {\n    b: {shape: stored_data}\n  }\n}\n"
+            ),
+            vec![shape(4)]
+        );
+    }
+
+    // compileReserved, compileStyle and the keyword errors of compileField.
+    #[test]
+    fn keyword_field_maps_are_not_objects() {
+        let shape = |line| (line, "deprecated-shape-name".to_owned());
+        assert!(warnings("stroke-width: {\n  shape: sql_table\n}\n").is_empty());
+        assert!(warnings("a.class: {\n  shape: sql_table\n}\n").is_empty());
+        assert!(
+            warnings("a: {\n  target-arrowhead: {\n    shape: stored_data\n  }\n}\n").is_empty()
+        );
+        assert_eq!(
+            warnings("t: {\n  shape: sql_table\n  grid-gap: int {constraint: foreign_key}\n}\n"),
+            vec![shape(2)]
+        );
+        // The same through the walk.
+        assert_eq!(
+            warnings(
+                "gone\ngone: null\nt: {\n  shape: sql_table\n  grid-gap: int {constraint: foreign_key}\n}\n"
+            ),
+            vec![shape(4)]
+        );
+    }
+
+    // A lazy glob deletes objects declared after it.
+    #[test]
+    fn deleted_objects_do_not_warn() {
+        assert!(
+            warnings("**: null\nt: {shape: sql_table; id: int {constraint: primary_key}}\n")
+                .is_empty()
+        );
+    }
+
+    // d2compiler.Compile returns the d2ir error before emitWarnings.
+    #[test]
+    fn ir_errors_discard_deprecations() {
+        assert!(warnings("a: {shape: sql_table}\nclass.q: a\n").is_empty());
+        assert!(
+            warnings("vars: {\n  d2-config: {\n    theme-id: 300\n  }\n}\nx.style.layers: true\n")
+                .is_empty()
+        );
+    }
 }
