@@ -81,29 +81,37 @@ fn png_appendix_shows_relinked_root_board_links() {
     // PNG appendix row for a root link (no pretty label) reads the relative
     // output path, "../index.png" or "../index.PNG", never "root". Pinned Go
     // v0.10.1 produces the same bytes for every file compared here.
+    // Each export runs in its own directory: leaf.png and leaf.PNG name the
+    // same file on case-insensitive filesystems (macOS APFS, NTFS).
     let root = std::env::temp_dir().join(format!("d2-png-relink-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    fs::write(
-        root.join("input.d2"),
-        "a: {link: layers.x}\nlayers: {x: {b: {link: _}}}\n",
-    )
-    .unwrap();
-    for output in ["lower.png", "upper.PNG", "leaf.png", "leaf.PNG"] {
+    for (directory, output) in [
+        ("lower", "out.png"),
+        ("upper", "out.PNG"),
+        ("leaf-lower", "leaf.png"),
+        ("leaf-upper", "leaf.PNG"),
+    ] {
+        let work = root.join(directory);
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            work.join("input.d2"),
+            "a: {link: layers.x}\nlayers: {x: {b: {link: _}}}\n",
+        )
+        .unwrap();
         let flags: &[&str] = if output.starts_with("leaf") {
             &["--target=layers.x"]
         } else {
             &[]
         };
-        let result = run(&root, flags, output);
+        let result = run(&work, flags, output);
         assert!(result.status.success(), "{:?}", result);
     }
     let read = |path: &str| fs::read(root.join(path)).unwrap();
     // The child row is the relinked path text, which carries the suffix.
-    assert_ne!(read("lower/x.png"), read("upper/x.PNG"));
+    assert_ne!(read("lower/out/x.png"), read("upper/out/x.PNG"));
     // A selected leaf resolves links against the full document, so it
     // matches the recursive export's child board byte for byte.
-    assert_eq!(read("leaf.png"), read("lower/x.png"));
-    assert_eq!(read("leaf.PNG"), read("upper/x.PNG"));
+    assert_eq!(read("leaf-lower/leaf.png"), read("lower/out/x.png"));
+    assert_eq!(read("leaf-upper/leaf.PNG"), read("upper/out/x.PNG"));
     fs::remove_dir_all(root).unwrap();
 }
 
