@@ -30,7 +30,7 @@ fn append_class(out: &mut String, items: &str, negated: bool, in_class: bool) {
 pub(super) fn translate(pattern: &str, tables: &unicode::Tables) -> String {
     // Only escapes and classes are rewritten; plain patterns such as keyword
     // alternations pass through.
-    if !pattern.contains(['\\', '[']) {
+    if !pattern.contains(['\\', '[']) && !pattern.contains("{,") {
         return optional_assertions(pattern.to_owned());
     }
     let word = tables.word_class;
@@ -110,6 +110,21 @@ pub(super) fn translate(pattern: &str, tables: &unicode::Tables) -> String {
             if c == '[' {
                 in_class = true;
                 class_start = true;
+            }
+            // regexp2's isTrueQuantifier requires a digit right after `{`,
+            // so `{,n}` is the literal text, not a `{0,n}` repeat.
+            if c == '{' && chars.get(i) == Some(&',') {
+                let digits = chars[i + 1..]
+                    .iter()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .count();
+                if chars.get(i + 1 + digits) == Some(&'}') {
+                    out.push_str(r"\{,");
+                    out.extend(&chars[i + 1..i + 1 + digits]);
+                    out.push_str(r"\}");
+                    i += digits + 2;
+                    continue;
+                }
             }
             out.push(c);
         }
@@ -1009,6 +1024,23 @@ mod tests {
                 .map(|result| result.unwrap().as_str())
                 .collect();
             assert_eq!(matches, expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_brace_without_a_leading_digit_is_literal() {
+        // regexp2 v2.13.2 syntax/parser.go isTrueQuantifier: `{,2}` is not a
+        // quantifier, while `{0,2}` and `{2,}` are.
+        for (pattern, text, expected) in [
+            (r"[ab]{,2}c", "abc", None),
+            (r"[ab]{,2}c", "a{,2}c", Some("a{,2}c")),
+            (r"[ab]{0,2}c", "abc", Some("abc")),
+            (r"[ab]{2,}c", "abac", Some("abac")),
+        ] {
+            let regex =
+                super::Regex::new(&super::translate(pattern, &super::unicode::UNICODE_17)).unwrap();
+            let found = regex.find(text).unwrap().map(|result| result.as_str());
+            assert_eq!(found, expected, "{pattern}");
         }
     }
 

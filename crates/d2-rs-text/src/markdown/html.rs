@@ -225,6 +225,18 @@ fn children(context: &Context, node: NodeId) -> Vec<NodeId> {
     result
 }
 
+/// renderTexts: an image's alt text is its descendant Text nodes only, so
+/// emphasis, links and code spans inside the brackets contribute no markup.
+fn render_texts(context: &Context, node: NodeId, source: &[u8], output: &mut HtmlBytes) {
+    for child in children(context, node) {
+        if matches!(context.arena.node(child).data, NodeKind::Text(_)) {
+            render_node(context, child, source, output);
+        } else {
+            render_texts(context, child, source, output);
+        }
+    }
+}
+
 fn render_children(context: &Context, node: NodeId, source: &[u8], output: &mut HtmlBytes) {
     for child in children(context, node) {
         render_node(context, child, source, output);
@@ -450,7 +462,8 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
         }
         NodeKind::List { marker, start, .. } => {
             if marker.is_ascii_digit() || start >= 0 {
-                if start > 0 && start != 1 {
+                // renderList: any ordered start other than 1, including 0.
+                if start != 1 {
                     let _ = writeln!(output, "<ol start=\"{start}\">");
                 } else {
                     output.push_str("<ol>\n");
@@ -478,8 +491,19 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
             if let Some(info) = info
                 && let NodeKind::Text(text) = &context.arena.node(info).data
             {
+                // ast.CodeBlock.Language: the first word of the info string.
+                let info = text.bytes(source);
+                let space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+                let start = info
+                    .iter()
+                    .position(|byte| !space(byte))
+                    .unwrap_or(info.len());
+                let end = info[start..]
+                    .iter()
+                    .position(space)
+                    .map_or(info.len(), |length| start + length);
                 output.push_str(" class=\"language-");
-                escape_attr(text.bytes(source), output);
+                escape_attr(&info[start..end], output);
                 output.push('"');
             }
             output.push('>');
@@ -528,8 +552,14 @@ fn render_node(context: &Context, node: NodeId, source: &[u8], output: &mut Html
                 output.push_bytes(&url_escape(&value, true));
             }
             output.push_str("\" alt=\"");
-            render_children(context, node, source, output);
-            output.push_str("\" />");
+            render_texts(context, node, source, output);
+            output.push('"');
+            if let Some(title) = destination(link.title.as_ref()) {
+                output.push_str(" title=\"");
+                escape_attr(&title, output);
+                output.push('"');
+            }
+            output.push_str(" />");
         }
         NodeKind::AutoLink(link) => {
             let label = context.autolink_label(node, &Bytes::new(source));
@@ -688,6 +718,70 @@ fn sanitize_links(input: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{render_html, unescape_html, unescape_markdown_text};
+
+    // Expected values are RenderMarkdown output from pinned D2 v0.10.1
+    // (Goldmark v2.1.16), for sources without a trailing newline as D2
+    // block strings supply them.
+    #[test]
+    fn block_structure_matches_goldmark_without_trailing_newline() {
+        for (source, expected) in [
+            // An indented code block that ends the source has no extra line.
+            (
+                "p\n\n    code1\n    code2",
+                "<p>p</p>\n<pre><code>code1\ncode2\n</code></pre>\n",
+            ),
+            // A block after a nested list stays in the outer item.
+            (
+                "- foo\n  - bar\n\n  baz",
+                "<ul>\n<li>\n<p>foo</p>\n<ul>\n<li>bar</li>\n</ul>\n<p>baz</p>\n</li>\n</ul>\n",
+            ),
+            (
+                "- foo\n  - bar\n  ```\n  code\n  ```",
+                "<ul>\n<li>foo\n<ul>\n<li>bar</li>\n</ul>\n<pre><code>code\n</code></pre>\n</li>\n</ul>\n",
+            ),
+            (
+                "1. a\n   - b\n     - c\n\n   d\n2. e",
+                "<ol>\n<li>\n<p>a</p>\n<ul>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n<p>d</p>\n</li>\n<li>\n<p>e</p>\n</li>\n</ol>\n",
+            ),
+            (
+                "- foo\n  - bar\n  1. baz",
+                "<ul>\n<li>foo\n<ul>\n<li>bar</li>\n</ul>\n<ol>\n<li>baz</li>\n</ol>\n</li>\n</ul>\n",
+            ),
+            // A blank quoted line closes the paragraph, so the next line is not lazy.
+            (
+                "> bar\n>\nbaz",
+                "<blockquote>\n<p>bar</p>\n</blockquote>\n<p>baz</p>\n",
+            ),
+            // A quote that opens with a bare marker line still parses its list.
+            (
+                ">\n> - z",
+                "<blockquote>\n<ul>\n<li>z</li>\n</ul>\n</blockquote>\n",
+            ),
+            // renderList writes every ordered start other than 1.
+            (
+                "0. zero\n1. one",
+                "<ol start=\"0\">\n<li>zero</li>\n<li>one</li>\n</ol>\n",
+            ),
+            // renderImage flattens the alt text and keeps the title.
+            (
+                "![a *b* [c](d) `e`](f.png \"t\")",
+                "<p><img src=\"f.png\" alt=\"a b c \" title=\"t\" /></p>\n",
+            ),
+            // A setext heading takes the closed paragraph's trimmed lines.
+            ("Foo  \n---\nbar", "<h2>Foo</h2>\n<p>bar</p>\n"),
+            // CodeBlock.Language is the first word of the info string.
+            (
+                "``` go title=x\ny\n```",
+                "<pre><code class=\"language-go\">y\n</code></pre>\n",
+            ),
+        ] {
+            assert_eq!(
+                super::render_markdown_html(source.as_bytes()),
+                expected,
+                "{source:?}"
+            );
+        }
+    }
 
     #[test]
     fn list_item_first_block_can_be_another_list() {

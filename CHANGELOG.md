@@ -12,6 +12,12 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- Markdown labels follow goldmark on nested lists, quotes, setext headings,
+  ordered-list starts, image alt text and raw HTML sizing; head-only HTML
+  elements error as in Go; a quoted list no longer hangs. Code blocks lex
+  raw strings and docstrings like Go's regexp2. Text shapes with a link and
+  tooltip keep Go's width, arrowhead labels beside block-string edge labels
+  measure in the edge's language, and CapsLock themes uppercase edge labels.
 - `d2 validate --warn` and MCP `check` now report Go's opt-in warnings
   (`unmatched-glob`, `overwritten-style`) and the default
   `contradictory-glob-filters` rule. Deprecated names in glob filter values

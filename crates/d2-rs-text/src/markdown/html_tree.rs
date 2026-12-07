@@ -588,9 +588,9 @@ impl Builder {
 
 /// html.Parse over Goldmark XHTML. Head-only elements that appear before any
 /// body content follow the "before head"/"in head" insertion modes
-/// (x/net/html parse.go) and land in `<head>`, so `validate_markdown_svg_nodes`
-/// never sees them. A script or style after body content stays in `<body>` and
-/// is still rejected.
+/// (x/net/html parse.go) and land in `<head>`. Callers that mirror
+/// LayoutMarkdown validate from the `<html>` root, so those are rejected like
+/// a script or style after body content, which stays in `<body>`.
 pub fn parse_document(html: &str) -> (Dom, NodeId) {
     let mut dom = Dom::default();
     let document = dom.add(NodeType::Document, String::new(), Vec::new());

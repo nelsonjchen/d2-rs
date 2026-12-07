@@ -87,8 +87,15 @@ impl Context {
         reader: &mut impl BlockCursor,
     ) -> BlockState {
         let (line, segment) = reader.peek_line();
-        let line = line.as_ref().map(|line| line.bytes());
-        let bytes = line.as_deref().unwrap_or_default();
+        // parser.parseBlocks closes every opened block when PeekLine returns
+        // nil, without calling Continue. Appending `stop - 1..stop` here
+        // would repeat the last source byte as an extra code line whenever
+        // the source does not end with a newline.
+        let Some(line) = line else {
+            return BlockState::CLOSE;
+        };
+        let line = line.bytes();
+        let bytes: &[u8] = &line;
         let segment = match indent_position(bytes, reader.line_offset(), segment.padding, 4) {
             Some((position, padding)) => code_segment(reader, segment, position, padding, 0),
             None if bytes.iter().all(|&byte| is_space(byte)) => {

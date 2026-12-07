@@ -72,7 +72,11 @@ pub fn validate_markdown_label(source: &str) -> Result<(), String> {
     }
     let html = render_html(source.as_bytes());
     let (dom, body) = crate::markdown::html_tree::parse_document(&html);
-    crate::markdown::html_tree::validate_markdown_svg_nodes(&dom, body)
+    // LayoutMarkdown validates the html.Parse root, so an element that the
+    // "in head" insertion mode moved into <head> (style, script, title,
+    // link, meta) is rejected like one in <body>.
+    let root = dom.node(body).parent.unwrap_or(body);
+    crate::markdown::html_tree::validate_markdown_svg_nodes(&dom, root)
 }
 
 impl MarkdownMeasurer<'_> {

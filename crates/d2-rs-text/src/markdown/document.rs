@@ -91,10 +91,11 @@ fn quote_allows_lazy_continuation(
     if line.iter().all(|&byte| is_space(byte)) {
         return false;
     }
+    // Only a paragraph that is still open takes a lazy line: a blank quoted
+    // line (`>` alone) has already closed it.
     let Some(last) = quoted_lines
-        .iter()
-        .rev()
-        .find(|segment| !quote_segment_is_blank(**segment, source))
+        .last()
+        .filter(|segment| !quote_segment_is_blank(**segment, source))
     else {
         return false;
     };
@@ -112,7 +113,10 @@ fn quote_allows_lazy_continuation(
     !atx_heading_interrupts_paragraph(line, line_offset)
         && !fenced_code_interrupts_paragraph(line)
         && !is_thematic_break(line, line_offset)
-        && !list_interrupts_paragraph(line)
+        // listParser.Open restricts an interrupting list (start 1, non-empty)
+        // only when the paragraph is a child of the container the list opens
+        // in. The lazy paragraph belongs to the quote, so any marker opens.
+        && super::list::parse_list_item(line).1 == super::list::ListItemType::NotList
         && !super::html_block::can_interrupt_paragraph(line)
 }
 
@@ -379,6 +383,7 @@ fn append_list_item_content(
                     || super::html_block::can_interrupt_paragraph(&bytes)
                     || super::list::parse_list_item(&bytes).1 != super::list::ListItemType::NotList)
             {
+                rewind_line(reader, before);
                 break;
             }
         }
@@ -425,6 +430,13 @@ fn append_list_item_content(
     false
 }
 
+/// Put the reader back where a line started. SetPosition keeps the peeked
+/// line, so a zero advance drops it.
+fn rewind_line(reader: &mut impl BlockCursor, start: (isize, Segment)) {
+    reader.set_position(start.0, start.1);
+    reader.advance(0);
+}
+
 fn append_list_continuation(
     context: &mut Context,
     item: NodeId,
@@ -434,7 +446,12 @@ fn append_list_continuation(
 ) -> (bool, bool) {
     let mut added = false;
     loop {
+        // An enclosing item may strip its indentation from this line before
+        // an inner item rejects it. The list that takes over must measure
+        // the whole line, as its own Continue does in parseBlocks.
+        let line_start = reader.position();
         if continue_item_containers(context, item, reader) == super::paragraph::BlockState::CLOSE {
+            rewind_line(reader, line_start);
             break;
         }
         let (line, _) = reader.peek_line();
@@ -481,13 +498,20 @@ fn parse_list(
     context.arena.append_child(parent, list);
     let mut blank_before_item = false;
     let mut last_item = None;
+    let nested = matches!(context.arena.node(parent).data, NodeKind::ListItem { .. });
     loop {
-        if matches!(context.arena.node(parent).data, NodeKind::ListItem { .. })
+        // parseBlocks continues the enclosing list and item before this
+        // list. Remember where the line starts so that, when this list
+        // closes on it, the enclosing list still sees its own indentation.
+        let mut line_start = reader.position();
+        if nested
             && continue_item_containers(context, parent, reader)
                 == super::paragraph::BlockState::CLOSE
         {
+            rewind_line(reader, line_start);
             break;
         }
+        let mut skipped_blank = false;
         // Goldmark keeps blank lines in the list so Continue can mark the
         // current item as loose before the next item is opened.  The
         // item-content helper intentionally leaves the reader on the blank
@@ -503,9 +527,24 @@ fn parse_list(
             }
             reader.advance_line();
             blank_before_item = true;
+            skipped_blank = true;
+        }
+        if skipped_blank {
+            line_start = reader.position();
+            // The enclosing item consumed only the blank lines above; it
+            // must strip its indentation from this line too before the
+            // nested list measures it.
+            if nested
+                && continue_item_containers(context, parent, reader)
+                    == super::paragraph::BlockState::CLOSE
+            {
+                rewind_line(reader, line_start);
+                break;
+            }
         }
         if let Some(item) = last_item {
             if context.continue_list(list, reader) == super::paragraph::BlockState::CLOSE {
+                rewind_line(reader, line_start);
                 break;
             }
             if continue_item_containers(context, item, reader)
@@ -729,6 +768,21 @@ fn append_quote_contents(
         let value = segment.value(source);
         super::list::parse_list_item(value.as_ref()).1 != super::list::ListItemType::NotList
     });
+    // Blank lines before the first block open nothing. Left in front of a
+    // list they reach the list branch below, which never consumes them.
+    let leading_blank = quoted_lines
+        .iter()
+        .take_while(|segment| quote_segment_is_blank(**segment, source))
+        .count();
+    if leading_blank > 0 && first_is_list {
+        append_quote_contents(
+            context,
+            blockquote,
+            quoted_lines[leading_blank..].to_vec(),
+            source,
+        );
+        return;
+    }
     if quoted_lines
         .iter()
         .any(|segment| quote_segment_is_blank(*segment, source))
@@ -1121,6 +1175,9 @@ pub(crate) fn parse_document_with(mut context: Context, source: &[u8]) -> (Conte
         {
             context.arena.append_child(root, heading);
             reader.advance_to_eol();
+            // closeBlocks closes the paragraph, trimming its last line,
+            // before the heading takes over its lines.
+            context.close_paragraph(paragraph, &reader);
             context.close_setext_heading(heading, &reader);
             reader.advance_line();
             continue;

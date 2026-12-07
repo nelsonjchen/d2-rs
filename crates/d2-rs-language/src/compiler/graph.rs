@@ -4894,17 +4894,18 @@ fn fit_source_shape(options: ShapeFitOptions) -> Size {
             padding_y += label_height;
         }
     }
-    if has_link_tooltip
+    // d2graph reserves a horizontal lane for the paired link/tooltip
+    // badge. The decoration is rendered outside the object box, so it
+    // does not affect the implicit height. SetDimensions skips only table,
+    // class and code shapes; text shapes (plain, Markdown, LaTeX) reserve
+    // the lane too.
+    let link_tooltip_lane = has_link_tooltip
         && !desired_width
         && !matches!(
             shape,
-            ShapeKind::Class | ShapeKind::SqlTable | ShapeKind::Code | ShapeKind::Text
-        )
-    {
-        // d2graph reserves a horizontal lane for the paired link/tooltip
-        // badge. The decoration is rendered outside the object box, so it
-        // does not affect the implicit height. v0.9.0 uses a fixed 64 px
-        // lane here (see d2graph.GetDefaultSize/SizeToContent).
+            ShapeKind::Class | ShapeKind::SqlTable | ShapeKind::Code
+        );
+    if link_tooltip_lane {
         padding_x += 64.0;
     }
 
@@ -4912,7 +4913,17 @@ fn fit_source_shape(options: ShapeFitOptions) -> Size {
         // D2's graph layer uses MIN_SHAPE_SIZE (5px) for text shapes. The
         // larger 12px floor belongs to tabular/class envelopes; applying it
         // here widens short Markdown labels and changes their raster origin.
-        ShapeKind::Text => (content_width.max(5.0), content_height.max(5.0)),
+        // shapeText has no default padding, so the link/tooltip lane is the
+        // only padding SizeToContent can add to it.
+        ShapeKind::Text => (
+            if link_tooltip_lane {
+                (content_width + 64.0).ceil()
+            } else {
+                content_width
+            }
+            .max(5.0),
+            content_height.max(5.0),
+        ),
         ShapeKind::Image => (128.0, 128.0),
         ShapeKind::Circle => {
             let diameter = (std::f64::consts::SQRT_2
@@ -7753,6 +7764,20 @@ fn lower_graph_in_class_context(
         // The connection's text-transform applies to the connection label only.
         let source_arrowhead_label = arrowhead_label("source-arrowhead");
         let target_arrowhead_label = arrowhead_label("target-arrowhead");
+        // It measures them through edge.Text(), which keeps the connection
+        // label's Language: GetTextDimensions takes its code branch for an
+        // arrowhead label beside any block-string connection label.
+        let measure_arrowhead_label = |text: &str| {
+            if measure_labels
+                && edge_language
+                    .as_deref()
+                    .is_some_and(|language| !language.is_empty())
+            {
+                measurer.measure_code_label_at_size(text, edge_font_size.unwrap_or(16))
+            } else {
+                measure_edge_label(text)
+            }
+        };
         let source_arrowhead_color =
             property_text_inherited(compiler, edge, &["source-arrowhead", "style", "font-color"]);
         let target_arrowhead_color =
@@ -7761,12 +7786,12 @@ fn lower_graph_in_class_context(
             graph_edge,
             EdgeArrowheadLabels {
                 source: source_arrowhead_label.map(|text| ArrowheadLabel {
-                    size: measure_edge_label(&text),
+                    size: measure_arrowhead_label(&text),
                     text,
                     color: source_arrowhead_color.clone(),
                 }),
                 target: target_arrowhead_label.map(|text| ArrowheadLabel {
-                    size: measure_edge_label(&text),
+                    size: measure_arrowhead_label(&text),
                     text,
                     color: target_arrowhead_color.clone(),
                 }),
@@ -7790,7 +7815,9 @@ fn lower_graph_in_class_context(
                 edge_transform.as_deref(),
                 caps_lock && measure_labels,
                 false,
-                edge_language.as_deref(),
+                // d2graph.go SetDimensions uppercases every connection label
+                // under CapsLock; only objects exempt latex.
+                None,
             )
         }) && !text.is_empty()
         {

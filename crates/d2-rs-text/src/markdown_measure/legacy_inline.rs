@@ -31,84 +31,14 @@ pub struct BlockAttrs {
     pub bottom: f64,
 }
 
-// Preserve the HTML projection, but admit supported HTML void elements into
-// the XML-backed measurement tree. Quoted attribute delimiters stay intact.
+// LayoutMarkdown measures the tree html.Parse builds from the Goldmark output
+// (parseMarkdownBody), not the output's own tag nesting. Raw HTML can differ
+// between the two: `<p>` inside a paragraph closes it, `<head>` or a stray
+// `<tr>` is dropped, a void element takes no children. Serialize the HTML
+// tree as the XML that the measurement walker reads.
 #[doc(hidden)]
 pub fn measurement_html(source: &str) -> String {
-    let source = normalize_html_names(source);
-    let mut output = String::new();
-    let mut cursor = 0;
-    let mut html_self_closing = false;
-    while let Some(relative) = source[cursor..].find('<') {
-        let start = cursor + relative;
-        output.push_str(&source[cursor..start]);
-        let mut end = start + 1;
-        let mut quote = None;
-        while end < source.len() {
-            let byte = source.as_bytes()[end];
-            if let Some(delimiter) = quote {
-                if byte == delimiter {
-                    quote = None;
-                }
-            } else if matches!(byte, b'\'' | b'"') {
-                quote = Some(byte);
-            } else if byte == b'>' {
-                break;
-            }
-            end += 1;
-        }
-        if end == source.len() {
-            output.push_str(&source[start..]);
-            return output;
-        }
-        let tag = &source[start + 1..end];
-        let name = tag
-            .split(|c: char| c.is_ascii_whitespace() || c == '/')
-            .next()
-            .unwrap_or("");
-        if !name.is_empty()
-            && tag.trim_end().ends_with('/')
-            && !matches!(
-                name,
-                "area"
-                    | "base"
-                    | "br"
-                    | "col"
-                    | "embed"
-                    | "hr"
-                    | "img"
-                    | "input"
-                    | "keygen"
-                    | "link"
-                    | "meta"
-                    | "param"
-                    | "source"
-                    | "track"
-                    | "wbr"
-            )
-        {
-            html_self_closing = true;
-        }
-        output.push_str(&source[start..end]);
-        if matches!(name, "br" | "img" | "hr") && !tag.trim_end().ends_with('/') {
-            output.push('/');
-        }
-        output.push('>');
-        cursor = end + 1;
-    }
-    output.push_str(&source[cursor..]);
-    // x/net/html drops whitespace before entering the document body. An
-    // artificial XML <body> would retain it as an inline run, swallowing a
-    // leading <br> instead of reserving its empty line box.
-    let before_body_whitespace = source
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t' | 12));
-    if html_self_closing || before_body_whitespace {
-        crate::markdown::html_tree::measurement_fragment(&source)
-    } else {
-        output
-    }
+    crate::markdown::html_tree::measurement_fragment(&normalize_html_names(source))
 }
 
 impl MarkdownMeasurer<'_> {
