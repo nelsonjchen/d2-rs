@@ -12,6 +12,9 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- TALA routes edges that cross cells of nested grid diagrams against the
+  nested grid's restored top label, as Go does after injecting nested
+  layouts, instead of the cell placeholder label.
 - Dagre no longer shifts nested layouts right when an inner container border
   sits left of the last one: like Go's dagro, only each container's last
   border pair sets the layout's left edge.

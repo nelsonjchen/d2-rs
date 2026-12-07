@@ -209,6 +209,47 @@ pub(crate) fn apply_scopes_except(
             (None, Some(_)) => Some(DynamicAxis::Columns),
             _ => None,
         };
+        // LayoutNested injects every extracted cell graph before it restores
+        // and routes this grid's crossings (d2layouts.go InjectNested, then
+        // edgeRouter). The engine router therefore reads each nested root's
+        // own label and icon positions for those edges, while the direct
+        // cell edges were routed against the packed placeholder cells.
+        let injected_router;
+        let scope_router = match router {
+            Some(router) if !detached_root_labels.is_empty() => {
+                let roots = &detached_root_labels;
+                injected_router = move |graph: &Graph,
+                                        result: &mut LayoutResult,
+                                        route_scope: Option<NodeId>,
+                                        origin: Point,
+                                        edges: &[(EdgeId, &d2_rs_core::Edge)]|
+                      -> Result<(), LayoutError> {
+                    let direct = edges.iter().all(|(_, edge)| {
+                        [edge.source, edge.target].into_iter().all(|id| {
+                            graph
+                                .node(id)
+                                .is_some_and(|node| node.parent == route_scope)
+                        })
+                    });
+                    if direct {
+                        return router(graph, result, route_scope, origin, edges);
+                    }
+                    let mut placeholders = Vec::new();
+                    for (&id, &root) in roots {
+                        if direct_grid_child(graph, id, scope).is_some()
+                            && let Some(label) = result.node_labels.get_mut(&id)
+                        {
+                            placeholders.push((id, std::mem::replace(label, root)));
+                        }
+                    }
+                    let routed = router(graph, result, route_scope, origin, edges);
+                    result.node_labels.extend(placeholders);
+                    routed
+                };
+                Some(&injected_router as &GridRouter<'_>)
+            }
+            router => router,
+        };
         apply_scope(
             graph,
             &mut result,
@@ -225,7 +266,7 @@ pub(crate) fn apply_scopes_except(
                 route_crossings,
             },
             cancellation,
-            router,
+            scope_router,
         )?;
         if let Some(label) = result.node_labels.get(&scope).copied() {
             detached_root_labels.insert(scope, label);

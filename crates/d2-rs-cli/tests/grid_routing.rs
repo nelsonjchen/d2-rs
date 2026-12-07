@@ -41,6 +41,45 @@ fn elk_grid_routes_against_reinjected_container_labels() {
 }
 
 #[test]
+fn tala_grid_crossings_route_against_injected_nested_grid_labels() {
+    // d2layouts.LayoutNested runs InjectNested (d2layouts.go:785-786), which
+    // restores the nested grid root's INSIDE_TOP_CENTER label
+    // (d2grid/layout.go:68-69), before edgeRouter routes the restored
+    // crossing (d2layouts.go:381). TALA's routeAdditionalEdges treats node
+    // labels as obstacles, so the stale INSIDE_MIDDLE_CENTER cell placeholder
+    // charges every launch from d1 instead of the hops under the top label.
+    let source = "g: { grid-columns: 2; grid-gap: 0; mem; disk: {grid-rows: 1}; net; \
+logs: {width: 175; height: 108}; code: {width: 100; height: 40} }\n\
+g.cpu -> g.net\ng.disk.d1 -> g.logs\n";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_d2-rs"))
+        .args(["--layout=tala", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let svg = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        svg.contains(
+            "d=\"M 125 210 L 143 210 S 153 210 153 200 L 153 180 S 153 170 163 170 L 179 170\""
+        ),
+        "{svg}"
+    );
+}
+
+#[test]
 fn elk_sequence_lifelines_ignore_restored_grid_crossings() {
     // LayoutNested removes crossings that touch an extracted grid actor before
     // d2sequence lays out the parent, then restores and reroutes them. Such a
