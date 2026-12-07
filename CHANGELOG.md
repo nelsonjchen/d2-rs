@@ -64,6 +64,9 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Changed
 
+- Dagre cross-rank spacing uses Go's indexed, axis-sorted shifter instead of a
+  quadratic scan, cutting large service diagrams (400 nodes) from about 1.6x
+  Go's wall time to parity.
 - ELK layout of large diagrams is up to 3.6x faster: model-order preservation
   uses elk-go's bitset transitive order instead of rebuilding ordered sets on
   every comparison.

@@ -12,7 +12,7 @@
 use super::{has_rankable_children, is_descendant, is_sequence_descendant};
 use d2_rs_core::stable_sort::StableSort;
 use d2_rs_core::{EdgeId, Graph, Insets, LabelPosition, NodeId, Point, Rect, ShapeKind};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
 fn active_nodes(graph: &Graph, boxes: &BTreeMap<NodeId, Rect>) -> Vec<NodeId> {
     // Both spacing passes range over Go's g.Objects, the same source-ordered
@@ -499,131 +499,427 @@ pub(super) fn adjust_rank_spacing(
     }
 }
 
-struct CrossIndex {
-    incident: BTreeMap<NodeId, Vec<(EdgeId, NodeId)>>,
+const NO_POSITION: u32 = u32::MAX;
+
+/// One incident edge of an active object: the edge, the object at its other
+/// end (itself for a self-loop) and whether this object is the edge's source.
+#[derive(Clone, Copy)]
+struct Incident {
+    edge: u32,
+    other: u32,
+    is_source: bool,
 }
 
-struct Reachable<'a> {
+/// d2dagrelayout/cross_rank.go's crossRankShifter. Objects are addressed by
+/// their position in `active` (Go's g.Objects order); the per-shift sets are
+/// epoch marks, parents, children and incident edges are indexed once per
+/// pass, and `check_below` searches the objects sorted along the shift axis
+/// (cross_rank_axis.go) instead of testing every object.
+struct CrossShifter<'a> {
     graph: &'a Graph,
-    boxes: &'a mut BTreeMap<NodeId, Rect>,
-    routes: &'a mut BTreeMap<EdgeId, Vec<Point>>,
     active: &'a [NodeId],
-    index: &'a CrossIndex,
-    root: NodeId,
+    horizontal: bool,
+    /// Test every object in `check_below` (tests compare it with the search).
+    scan_all: bool,
+    rects: Vec<Rect>,
+    /// Position of the parent, or `NO_POSITION` without an active parent.
+    parent: Vec<u32>,
+    child_start: Vec<u32>,
+    child_list: Vec<u32>,
+    incident_start: Vec<u32>,
+    incident_list: Vec<Incident>,
+    /// Routes by edge index; edges without a published route stay `None`.
+    routes: Vec<Option<&'a mut Vec<Point>>>,
+
+    epoch: u32,
+    seen: Vec<u32>,
+    shifted: Vec<u32>,
+    needs_move: Vec<u32>,
+    grown: Vec<u32>,
+    increased_mark: Vec<u32>,
+    edge_shifted: Vec<u32>,
+
+    /// cross_rank_axis.go axisOrder: `axis_key[i]` is the axis coordinate of
+    /// object `i` from before the shift in progress, and `axis_order` lists
+    /// the objects with a non-NaN key by increasing key. Within one shift an
+    /// object's coordinate changes only when it is shifted, and a shifted
+    /// object is seen, which `check_below` never queues; growing changes only
+    /// a size. So the key equals the live coordinate of everything
+    /// `check_below` can queue.
+    axis_key: Vec<f64>,
+    axis_order: Vec<u32>,
+    axis_built: bool,
+    axis_tmp: Vec<u32>,
+    candidates: Vec<u32>,
+
+    // The shift in progress.
+    root: u32,
     start: f64,
     distance: f64,
-    horizontal: bool,
     margin: bool,
-    queue: VecDeque<NodeId>,
-    needs_move: BTreeSet<NodeId>,
-    seen: BTreeSet<NodeId>,
-    seen_order: Vec<NodeId>,
-    shifted: BTreeSet<NodeId>,
-    shifted_edges: BTreeSet<EdgeId>,
+    queue: Vec<u32>,
+    head: usize,
+    seen_order: Vec<u32>,
+    moved_order: Vec<u32>,
+    increased: Vec<u32>,
 }
 
-impl Reachable<'_> {
-    fn enqueue(&mut self, id: NodeId) {
-        if self.active.contains(&id) && !self.seen.contains(&id) {
-            self.queue.push_back(id);
+impl<'a> CrossShifter<'a> {
+    fn new(
+        graph: &'a Graph,
+        active: &'a [NodeId],
+        boxes: &BTreeMap<NodeId, Rect>,
+        routes: &'a mut BTreeMap<EdgeId, Vec<Point>>,
+        horizontal: bool,
+        scan_all: bool,
+    ) -> Self {
+        let count = active.len();
+        let mut position = vec![NO_POSITION; graph.nodes.len()];
+        for (index, id) in active.iter().enumerate() {
+            position[id.0 as usize] = index as u32;
+        }
+        let position_of = |id: NodeId| position.get(id.0 as usize).copied().unwrap_or(NO_POSITION);
+        let rects = active.iter().map(|id| boxes[id]).collect::<Vec<_>>();
+        let parent = active
+            .iter()
+            .map(|id| {
+                graph
+                    .node(*id)
+                    .and_then(|node| node.parent)
+                    .map_or(NO_POSITION, position_of)
+            })
+            .collect::<Vec<_>>();
+
+        // Children in `active` order, as the full scan found them.
+        let mut child_start = vec![0u32; count + 1];
+        for &parent in &parent {
+            if parent != NO_POSITION {
+                child_start[parent as usize + 1] += 1;
+            }
+        }
+        for index in 1..=count {
+            child_start[index] += child_start[index - 1];
+        }
+        let mut next = child_start.clone();
+        let mut child_list = vec![0u32; child_start[count] as usize];
+        for (child, &parent) in parent.iter().enumerate() {
+            if parent != NO_POSITION {
+                child_list[next[parent as usize] as usize] = child as u32;
+                next[parent as usize] += 1;
+            }
+        }
+
+        // Incident edges in graph edge order, a self-loop once
+        // (cross_rank.go newCrossRankIndex).
+        let endpoints = graph
+            .edges()
+            .map(|(id, edge)| (id.0, position_of(edge.source), position_of(edge.target)))
+            .filter(|&(_, source, target)| source != NO_POSITION && target != NO_POSITION)
+            .collect::<Vec<_>>();
+        let mut incident_start = vec![0u32; count + 1];
+        for &(_, source, target) in &endpoints {
+            incident_start[source as usize + 1] += 1;
+            if source != target {
+                incident_start[target as usize + 1] += 1;
+            }
+        }
+        for index in 1..=count {
+            incident_start[index] += incident_start[index - 1];
+        }
+        let mut next = incident_start.clone();
+        let mut incident_list = vec![
+            Incident {
+                edge: 0,
+                other: 0,
+                is_source: false,
+            };
+            incident_start[count] as usize
+        ];
+        for &(edge, source, target) in &endpoints {
+            incident_list[next[source as usize] as usize] = Incident {
+                edge,
+                other: target,
+                is_source: true,
+            };
+            next[source as usize] += 1;
+            if source != target {
+                incident_list[next[target as usize] as usize] = Incident {
+                    edge,
+                    other: source,
+                    is_source: false,
+                };
+                next[target as usize] += 1;
+            }
+        }
+
+        let edge_count = graph.edges.len();
+        let mut route_refs = Vec::new();
+        route_refs.resize_with(edge_count, || None);
+        for (id, route) in routes.iter_mut() {
+            if let Some(slot) = route_refs.get_mut(id.0 as usize) {
+                *slot = Some(route);
+            }
+        }
+
+        Self {
+            graph,
+            active,
+            horizontal,
+            scan_all,
+            rects,
+            parent,
+            child_start,
+            child_list,
+            incident_start,
+            incident_list,
+            routes: route_refs,
+            epoch: 0,
+            seen: vec![0; count],
+            shifted: vec![0; count],
+            needs_move: vec![0; count],
+            grown: vec![0; count],
+            increased_mark: vec![0; count],
+            edge_shifted: vec![0; edge_count],
+            axis_key: Vec::new(),
+            axis_order: Vec::new(),
+            axis_built: false,
+            axis_tmp: Vec::new(),
+            candidates: Vec::new(),
+            root: 0,
+            start: 0.0,
+            distance: 0.0,
+            margin: false,
+            queue: Vec::new(),
+            head: 0,
+            seen_order: Vec::new(),
+            moved_order: Vec::new(),
+            increased: Vec::new(),
         }
     }
 
-    fn check_below(&mut self, id: NodeId) {
-        let current = self.boxes[&id];
-        let original_end = end(current, self.horizontal)
-            - if self.shifted.contains(&id) {
+    fn enqueue(&mut self, position: u32) {
+        if self.seen[position as usize] != self.epoch {
+            self.queue.push(position);
+        }
+    }
+
+    fn build_axis_order(&mut self) {
+        let horizontal = self.horizontal;
+        self.axis_key.clear();
+        self.axis_key
+            .extend(self.rects.iter().map(|rect| start(*rect, horizontal)));
+        self.axis_order.clear();
+        self.axis_order.extend(
+            (0..self.rects.len() as u32).filter(|&index| !self.axis_key[index as usize].is_nan()),
+        );
+        let key = &self.axis_key;
+        self.axis_order
+            .sort_by(|&left, &right| key[left as usize].total_cmp(&key[right as usize]));
+        self.axis_built = true;
+    }
+
+    /// cross_rank_axis.go moveShifted: re-key the objects the finished shift
+    /// moved. They keep their order among themselves (adding the distance is
+    /// monotonic), so merging them back restores the sort in linear time.
+    fn move_shifted(&mut self) {
+        if !self.axis_built {
+            return;
+        }
+        let epoch = self.epoch;
+        let mut moved = false;
+        let mut rebuild = false;
+        for index in 0..self.rects.len() {
+            if self.shifted[index] == epoch {
+                let old = self.axis_key[index];
+                let new = start(self.rects[index], self.horizontal);
+                self.axis_key[index] = new;
+                moved = true;
+                if new.is_nan() && !old.is_nan() {
+                    rebuild = true;
+                }
+            }
+        }
+        if !moved {
+            return;
+        }
+        if rebuild {
+            self.build_axis_order();
+            return;
+        }
+        let mut shifted = std::mem::take(&mut self.axis_tmp);
+        shifted.clear();
+        let mut kept = 0;
+        for cursor in 0..self.axis_order.len() {
+            let index = self.axis_order[cursor];
+            if self.shifted[index as usize] == epoch {
+                shifted.push(index);
+            } else {
+                self.axis_order[kept] = index;
+                kept += 1;
+            }
+        }
+        // Merge from the back: axis_order[..kept] and shifted are both sorted.
+        let key = &self.axis_key;
+        let mut out = self.axis_order.len();
+        let mut remaining = shifted.len();
+        while remaining > 0 {
+            out -= 1;
+            if kept > 0
+                && key[self.axis_order[kept - 1] as usize] > key[shifted[remaining - 1] as usize]
+            {
+                self.axis_order[out] = self.axis_order[kept - 1];
+                kept -= 1;
+            } else {
+                self.axis_order[out] = shifted[remaining - 1];
+                remaining -= 1;
+            }
+        }
+        self.axis_tmp = shifted;
+    }
+
+    /// Queue the objects below `id` that would come within the threshold
+    /// after the shift, in `active` order.
+    fn check_below(&mut self, id: u32) {
+        let horizontal = self.horizontal;
+        let current = self.rects[id as usize];
+        let original_end = end(current, horizontal)
+            - if self.shifted[id as usize] == self.epoch {
                 self.distance
             } else {
                 0.0
             };
-        for &other in self.active {
-            if other == id || is_descendant(self.graph, id, other) {
+        let limit = original_end + self.distance + 100.0;
+        let crosses = |other_rect: Rect| {
+            start(current, !horizontal) < end(other_rect, !horizontal)
+                && start(other_rect, !horizontal) < end(current, !horizontal)
+        };
+        if !self.axis_built {
+            for other in 0..self.rects.len() as u32 {
+                let other_rect = self.rects[other as usize];
+                if original_end < start(other_rect, horizontal)
+                    && start(other_rect, horizontal) < limit
+                    && crosses(other_rect)
+                    && other != id
+                    && !is_descendant(
+                        self.graph,
+                        self.active[id as usize],
+                        self.active[other as usize],
+                    )
+                {
+                    self.enqueue(other);
+                }
+            }
+            return;
+        }
+        // cross_rank_axis.go queueInWindow: the unseen objects whose key lies
+        // strictly between original_end and limit, queued in `active` order.
+        let key = &self.axis_key;
+        let order = &self.axis_order;
+        let mut cursor = order.partition_point(|&index| !(key[index as usize] > original_end));
+        let mut candidates = std::mem::take(&mut self.candidates);
+        candidates.clear();
+        while cursor < order.len() {
+            let other = order[cursor];
+            cursor += 1;
+            if !(key[other as usize] < limit) {
+                break;
+            }
+            if self.seen[other as usize] == self.epoch {
                 continue;
             }
-            let other_rect = self.boxes[&other];
-            if original_end < start(other_rect, self.horizontal)
-                && start(other_rect, self.horizontal) < original_end + self.distance + 100.0
-                && start(current, !self.horizontal) < end(other_rect, !self.horizontal)
-                && start(other_rect, !self.horizontal) < end(current, !self.horizontal)
+            if crosses(self.rects[other as usize])
+                && other != id
+                && !is_descendant(
+                    self.graph,
+                    self.active[id as usize],
+                    self.active[other as usize],
+                )
             {
-                self.enqueue(other);
+                candidates.push(other);
             }
         }
+        candidates.sort_unstable();
+        self.queue.extend_from_slice(&candidates);
+        self.candidates = candidates;
     }
 
     fn process_queue(&mut self) {
-        while let Some(id) = self.queue.pop_front() {
-            if self.seen.contains(&id) {
+        let epoch = self.epoch;
+        let horizontal = self.horizontal;
+        let (start_position, distance) = (self.start, self.distance);
+        while self.head < self.queue.len() {
+            let id = self.queue[self.head];
+            self.head += 1;
+            let at = id as usize;
+            if self.seen[at] == epoch {
                 continue;
             }
-            let current_start = start(self.boxes[&id], self.horizontal);
-            if id != self.root && !self.needs_move.contains(&id) && current_start < self.start {
+            let current_start = start(self.rects[at], horizontal);
+            let needs_move = self.needs_move[at] == epoch;
+            if id != self.root && !needs_move && current_start < start_position {
                 continue;
             }
-            let shifts = self.needs_move.contains(&id)
+            let shifts = needs_move
                 || if self.margin {
-                    self.start <= current_start
+                    start_position <= current_start
                 } else {
-                    self.start < current_start
+                    start_position < current_start
                 };
             if shifts {
-                move_box(
-                    self.boxes.get_mut(&id).unwrap(),
-                    self.distance,
-                    self.horizontal,
-                );
-                self.shifted.insert(id);
+                move_box(&mut self.rects[at], distance, horizontal);
+                self.shifted[at] = epoch;
+                self.moved_order.push(id);
             }
-            self.seen.insert(id);
+            self.seen[at] = epoch;
             self.seen_order.push(id);
-            if !is_descendant(self.graph, id, self.root)
-                && let Some(parent) = self.graph.node(id).and_then(|node| node.parent)
+            let parent = self.parent[at];
+            if parent != NO_POSITION
+                && !is_descendant(self.graph, self.active[at], self.active[self.root as usize])
             {
                 self.enqueue(parent);
             }
-            for &child in self.active {
-                if self.graph.node(child).and_then(|node| node.parent) == Some(id) {
-                    self.enqueue(child);
-                }
+            for cursor in self.child_start[at]..self.child_start[at + 1] {
+                let child = self.child_list[cursor as usize];
+                self.enqueue(child);
             }
-            let incident = self.index.incident.get(&id).cloned().unwrap_or_default();
-            for (edge_id, other) in incident {
-                if !self.shifted_edges.insert(edge_id) {
+            for cursor in self.incident_start[at]..self.incident_start[at + 1] {
+                let Incident {
+                    edge,
+                    other,
+                    is_source,
+                } = self.incident_list[cursor as usize];
+                if self.edge_shifted[edge as usize] == epoch {
                     continue;
                 }
+                self.edge_shifted[edge as usize] = epoch;
                 if id == other {
-                    if let Some(route) = self.routes.get_mut(&edge_id) {
+                    if let Some(route) = self.routes[edge as usize].as_deref_mut() {
                         for point in route {
-                            move_point(point, self.distance, self.horizontal);
+                            move_point(point, distance, horizontal);
                         }
                     }
                     continue;
                 }
-                let edge = &self.graph.edges[edge_id.0 as usize];
-                let is_source = edge.source == id;
-                if let Some(route) = self
-                    .routes
-                    .get_mut(&edge_id)
+                if let Some(route) = self.routes[edge as usize]
+                    .as_deref_mut()
                     .filter(|route| !route.is_empty())
                 {
                     let far_index = if is_source { route.len() - 1 } else { 0 };
-                    let far = point_axis(route[far_index], self.horizontal);
-                    if self.start <= far
-                        && end(self.boxes[&other], self.horizontal) < far + self.distance
+                    let far = point_axis(route[far_index], horizontal);
+                    if start_position <= far
+                        && end(self.rects[other as usize], horizontal) < far + distance
                     {
-                        self.needs_move.insert(other);
+                        self.needs_move[other as usize] = epoch;
                     }
                     let near_index = if is_source { 0 } else { route.len() - 1 };
-                    let near = point_axis(route[near_index], self.horizontal);
-                    let special = shifts
-                        && near < start(self.boxes[&id], self.horizontal)
-                        && near < self.start;
+                    let near = point_axis(route[near_index], horizontal);
+                    let special =
+                        shifts && near < start(self.rects[at], horizontal) && near < start_position;
                     for (index, point) in route.iter_mut().enumerate() {
                         if (special && index == near_index)
-                            || self.start <= point_axis(*point, self.horizontal)
+                            || start_position <= point_axis(*point, horizontal)
                         {
-                            move_point(point, self.distance, self.horizontal);
+                            move_point(point, distance, horizontal);
                         }
                     }
                 }
@@ -632,89 +928,91 @@ impl Reachable<'_> {
             self.check_below(id);
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn shift_reachable(
-    graph: &Graph,
-    boxes: &mut BTreeMap<NodeId, Rect>,
-    routes: &mut BTreeMap<EdgeId, Vec<Point>>,
-    active: &[NodeId],
-    index: &CrossIndex,
-    root: NodeId,
-    start_position: f64,
-    distance: f64,
-    horizontal: bool,
-    margin: bool,
-) -> BTreeSet<NodeId> {
-    let mut walk = Reachable {
-        graph,
-        boxes,
-        routes,
-        active,
-        index,
-        root,
-        start: start_position,
-        distance,
-        horizontal,
-        margin,
-        queue: VecDeque::from([root]),
-        needs_move: BTreeSet::new(),
-        seen: BTreeSet::new(),
-        seen_order: Vec::new(),
-        shifted: BTreeSet::new(),
-        shifted_edges: BTreeSet::new(),
-    };
-    walk.process_queue();
-    #[cfg(feature = "diagnostic-traces")]
-    super::diagnostics::cross_seen_order(
-        graph,
-        root,
-        start_position,
-        distance,
-        horizontal,
-        margin,
-        &walk.seen_order,
-    );
-    let mut grown = BTreeSet::new();
-    // Go's iterator retains the original eight-slot group when a small
-    // seen map grows (internal/runtime/maps/table.go, Iter.Init/Next).
-    // Collision processing may append more seen objects below, but entries
-    // inserted into the replacement table are outside that iterator's group.
-    let iteration_limit = if walk.seen_order.len() <= 8 {
-        8
-    } else {
-        usize::MAX
-    };
-    let mut cursor = 0;
-    while cursor < walk.seen_order.len().min(iteration_limit) {
-        let id = walk.seen_order[cursor];
-        cursor += 1;
-        let mut parent = graph.node(id).and_then(|node| node.parent);
-        while let Some(id) = parent {
-            if !active.contains(&id) || walk.shifted.contains(&id) || grown.contains(&id) {
-                break;
-            }
-            if start(walk.boxes[&id], horizontal) < start_position {
-                grow_box(walk.boxes.get_mut(&id).unwrap(), distance, horizontal);
-                grown.insert(id);
-                walk.check_below(id);
-                walk.process_queue();
-            }
-            parent = graph.node(id).and_then(|node| node.parent);
+    /// Move `root`, and what is reachable from it at or past `start_position`,
+    /// by `distance`, and grow the containers that span `start_position`.
+    /// For a margin shift, `self.increased` then holds the moved objects with
+    /// no other moved object just above them.
+    fn shift(&mut self, root: u32, start_position: f64, distance: f64, margin: bool) {
+        let horizontal = self.horizontal;
+        self.epoch += 1;
+        let epoch = self.epoch;
+        self.root = root;
+        self.start = start_position;
+        self.distance = distance;
+        self.margin = margin;
+        self.queue.clear();
+        self.queue.push(root);
+        self.head = 0;
+        self.seen_order.clear();
+        self.moved_order.clear();
+        self.increased.clear();
+        // The keys must be the coordinates from before this shift moves anything.
+        if !self.scan_all && !self.axis_built {
+            self.build_axis_order();
         }
-    }
-    let moved = walk.shifted.union(&grown).copied().collect::<Vec<_>>();
-    moved
-        .iter()
-        .copied()
-        .filter(|id| {
-            let current = walk.boxes[id];
-            !moved.iter().any(|other| {
+        self.process_queue();
+        #[cfg(feature = "diagnostic-traces")]
+        super::diagnostics::cross_seen_order(
+            self.graph,
+            self.active[root as usize],
+            start_position,
+            distance,
+            horizontal,
+            margin,
+            &self
+                .seen_order
+                .iter()
+                .map(|&position| self.active[position as usize])
+                .collect::<Vec<_>>(),
+        );
+        // Go's iterator retains the original eight-slot group when a small
+        // seen map grows (internal/runtime/maps/table.go, Iter.Init/Next).
+        // Collision processing may append more seen objects below, but entries
+        // inserted into the replacement table are outside that iterator's group.
+        let iteration_limit = if self.seen_order.len() <= 8 {
+            8
+        } else {
+            usize::MAX
+        };
+        let mut cursor = 0;
+        while cursor < self.seen_order.len().min(iteration_limit) {
+            let id = self.seen_order[cursor];
+            cursor += 1;
+            let mut parent = self.parent[id as usize];
+            while parent != NO_POSITION {
+                let at = parent as usize;
+                if self.shifted[at] == epoch || self.grown[at] == epoch {
+                    break;
+                }
+                if start(self.rects[at], horizontal) < start_position {
+                    grow_box(&mut self.rects[at], distance, horizontal);
+                    self.grown[at] = epoch;
+                    self.moved_order.push(parent);
+                    self.check_below(parent);
+                    self.process_queue();
+                }
+                parent = self.parent[at];
+            }
+        }
+        self.move_shifted();
+        if !margin {
+            // Only margin shifts use the result, which reads but never writes.
+            return;
+        }
+        // The result is a set: whether a moved object counts depends only on
+        // the final positions of the moved objects, not on their order.
+        for cursor in 0..self.moved_order.len() {
+            let id = self.moved_order[cursor];
+            if self.increased_mark[id as usize] == epoch {
+                continue;
+            }
+            let current = self.rects[id as usize];
+            let blocked = self.moved_order.iter().any(|&other| {
                 if other == id {
                     return false;
                 }
-                let other_rect = walk.boxes[other];
+                let other_rect = self.rects[other as usize];
                 if end(other_rect, !horizontal) < start(current, !horizontal)
                     || end(current, !horizontal) < start(other_rect, !horizontal)
                 {
@@ -722,9 +1020,13 @@ fn shift_reachable(
                 }
                 start(other_rect, horizontal) < start(current, horizontal)
                     && start(current, horizontal) < end(other_rect, horizontal) + 100.0
-            })
-        })
-        .collect()
+            });
+            if !blocked {
+                self.increased_mark[id as usize] = epoch;
+                self.increased.push(id);
+            }
+        }
+    }
 }
 
 /// Apply cross-axis margins/padding in source object order.
@@ -736,113 +1038,65 @@ pub(super) fn adjust_cross_rank_spacing(
     _rank_sep: f64,
     horizontal: bool,
 ) {
+    adjust_cross_rank_spacing_with(graph, boxes, routes, horizontal, false);
+}
+
+/// `adjust_cross_rank_spacing`; `scan_all` makes `check_below` test every
+/// object instead of searching the sorted axis (tests compare the two).
+fn adjust_cross_rank_spacing_with(
+    graph: &Graph,
+    boxes: &mut BTreeMap<NodeId, Rect>,
+    routes: &mut BTreeMap<EdgeId, Vec<Point>>,
+    horizontal: bool,
+    scan_all: bool,
+) {
     let active = active_nodes(graph, boxes);
-    let mut index = CrossIndex {
-        incident: BTreeMap::new(),
-    };
-    for (id, edge) in graph.edges() {
-        if !active.contains(&edge.source) || !active.contains(&edge.target) {
-            continue;
-        }
-        index
-            .incident
-            .entry(edge.source)
-            .or_default()
-            .push((id, edge.target));
-        if edge.source != edge.target {
-            index
-                .incident
-                .entry(edge.target)
-                .or_default()
-                .push((id, edge.source));
-        }
-    }
-    let mut previous_before = BTreeMap::<NodeId, f64>::new();
-    let mut previous_after = BTreeMap::<NodeId, f64>::new();
-    for &id in &active {
+    let mut shifter = CrossShifter::new(graph, &active, boxes, routes, horizontal, scan_all);
+    // The largest margin by which each object was already moved away from
+    // the side being processed; 0 for an object that was never moved.
+    let mut previous_before = vec![0.0f64; active.len()];
+    let mut previous_after = vec![0.0f64; active.len()];
+    for (at, &id) in active.iter().enumerate() {
         let node = graph.node(id).unwrap();
         if node.grid_rows.is_some() || node.grid_columns.is_some() {
             continue;
         }
+        let position = at as u32;
         let (margin, padding) = object_spacing(graph, id);
-        let margin_after =
-            after(margin, horizontal) - previous_after.get(&id).copied().unwrap_or(0.0);
+        let margin_after = after(margin, horizontal) - previous_after[at];
         if margin_after > 0.0 {
-            let position = end(boxes[&id], horizontal);
-            for moved in shift_reachable(
-                graph,
-                boxes,
-                routes,
-                &active,
-                &index,
-                id,
-                position,
-                margin_after,
-                horizontal,
-                true,
-            ) {
-                previous_after
-                    .entry(moved)
-                    .and_modify(|value| *value = value.max(margin_after))
-                    .or_insert(margin_after);
+            let plane = end(shifter.rects[at], horizontal);
+            shifter.shift(position, plane, margin_after, true);
+            for &moved in &shifter.increased {
+                let previous = &mut previous_after[moved as usize];
+                *previous = previous.max(margin_after);
             }
         }
         let padding_after = after(padding, horizontal);
         if padding_after > 0.0 {
-            let position = end(boxes[&id], horizontal);
-            shift_reachable(
-                graph,
-                boxes,
-                routes,
-                &active,
-                &index,
-                id,
-                position,
-                padding_after,
-                horizontal,
-                false,
-            );
-            grow_box(boxes.get_mut(&id).unwrap(), padding_after, horizontal);
+            let plane = end(shifter.rects[at], horizontal);
+            shifter.shift(position, plane, padding_after, false);
+            grow_box(&mut shifter.rects[at], padding_after, horizontal);
         }
-        let margin_before =
-            before(margin, horizontal) - previous_before.get(&id).copied().unwrap_or(0.0);
+        let margin_before = before(margin, horizontal) - previous_before[at];
         if margin_before > 0.0 {
-            let position = start(boxes[&id], horizontal);
-            for moved in shift_reachable(
-                graph,
-                boxes,
-                routes,
-                &active,
-                &index,
-                id,
-                position,
-                margin_before,
-                horizontal,
-                true,
-            ) {
-                previous_before
-                    .entry(moved)
-                    .and_modify(|value| *value = value.max(margin_before))
-                    .or_insert(margin_before);
+            let plane = start(shifter.rects[at], horizontal);
+            shifter.shift(position, plane, margin_before, true);
+            for &moved in &shifter.increased {
+                let previous = &mut previous_before[moved as usize];
+                *previous = previous.max(margin_before);
             }
         }
         let padding_before = before(padding, horizontal);
         if padding_before > 0.0 {
-            let position = start(boxes[&id], horizontal);
-            shift_reachable(
-                graph,
-                boxes,
-                routes,
-                &active,
-                &index,
-                id,
-                position,
-                padding_before,
-                horizontal,
-                false,
-            );
-            grow_box(boxes.get_mut(&id).unwrap(), padding_before, horizontal);
+            let plane = start(shifter.rects[at], horizontal);
+            shifter.shift(position, plane, padding_before, false);
+            grow_box(&mut shifter.rects[at], padding_before, horizontal);
         }
+    }
+    let rects = shifter.rects;
+    for (id, rect) in active.iter().zip(rects) {
+        *boxes.get_mut(id).unwrap() = rect;
     }
 }
 
@@ -1149,5 +1403,136 @@ mod tests {
             ]
         );
         assert!(graph.edge_route(edge).is_empty());
+    }
+
+    #[test]
+    fn cross_spacing_axis_search_matches_the_full_scan() {
+        // d2dagrelayout/cross_rank_test.go compares the same two variants.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let positions = [
+            LabelPosition::OutsideLeftMiddle,
+            LabelPosition::OutsideTopLeft,
+            LabelPosition::OutsideTopRight,
+            LabelPosition::OutsideTopCenter,
+            LabelPosition::OutsideBottomCenter,
+            LabelPosition::InsideTopCenter,
+            LabelPosition::InsideMiddleCenter,
+        ];
+        let mut changed = 0;
+        for _ in 0..300 {
+            let mut graph = Graph::default();
+            let count = 4 + next(36);
+            let mut ids = Vec::new();
+            let mut boxes = BTreeMap::new();
+            for index in 0..count {
+                let size = Size {
+                    width: (20 + 10 * next(14)) as f64,
+                    height: (20 + 10 * next(14)) as f64,
+                };
+                let id = graph.add_node(Node::new(format!("n{index}"), size));
+                let parent = (index > 0 && next(3) == 0).then(|| ids[next(index)]);
+                let node = graph.node_mut(id).unwrap();
+                node.parent = parent;
+                if next(2) == 0 {
+                    node.has_icon = true;
+                    if next(4) != 0 {
+                        node.icon_position = Some(positions[next(positions.len())]);
+                    }
+                }
+                if next(3) == 0 {
+                    node.label_size = Some(Size {
+                        width: (10 * next(20)) as f64,
+                        height: (10 * next(5)) as f64,
+                    });
+                }
+                // A coarse grid gives many equal coordinates and overlaps.
+                boxes.insert(
+                    id,
+                    rect(
+                        (10 * next(50)) as f64,
+                        (10 * next(50)) as f64,
+                        size.width,
+                        size.height,
+                    ),
+                );
+                ids.push(id);
+            }
+            let mut routes = BTreeMap::new();
+            for _ in 0..next(count + 1) {
+                let source = ids[next(count)];
+                let target = ids[next(count)];
+                let edge = graph.add_edge(Edge { source, target });
+                if next(8) != 0 {
+                    let route = (0..2 + next(3))
+                        .map(|_| Point {
+                            x: (10 * next(60)) as f64,
+                            y: (10 * next(60)) as f64,
+                        })
+                        .collect::<Vec<_>>();
+                    routes.insert(edge, route);
+                }
+            }
+            let bits = |boxes: &BTreeMap<NodeId, Rect>, routes: &BTreeMap<EdgeId, Vec<Point>>| {
+                let boxes = boxes
+                    .iter()
+                    .map(|(id, rect)| {
+                        (
+                            *id,
+                            [
+                                rect.origin.x.to_bits(),
+                                rect.origin.y.to_bits(),
+                                rect.size.width.to_bits(),
+                                rect.size.height.to_bits(),
+                            ],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let routes = routes
+                    .iter()
+                    .map(|(id, route)| {
+                        (
+                            *id,
+                            route
+                                .iter()
+                                .map(|point| [point.x.to_bits(), point.y.to_bits()])
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (boxes, routes)
+            };
+            for horizontal in [false, true] {
+                let (mut scanned_boxes, mut scanned_routes) = (boxes.clone(), routes.clone());
+                adjust_cross_rank_spacing_with(
+                    &graph,
+                    &mut scanned_boxes,
+                    &mut scanned_routes,
+                    horizontal,
+                    true,
+                );
+                let (mut searched_boxes, mut searched_routes) = (boxes.clone(), routes.clone());
+                adjust_cross_rank_spacing_with(
+                    &graph,
+                    &mut searched_boxes,
+                    &mut searched_routes,
+                    horizontal,
+                    false,
+                );
+                assert_eq!(
+                    bits(&scanned_boxes, &scanned_routes),
+                    bits(&searched_boxes, &searched_routes)
+                );
+                if bits(&scanned_boxes, &scanned_routes) != bits(&boxes, &routes) {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 300, "only {changed} passes moved anything");
     }
 }

@@ -50,12 +50,14 @@ pub(super) struct OrderResult {
     pub(super) used_bias: bool,
 }
 
+// The maps are lookup-only: the sweeps read one node's children, incoming
+// edges or border pair, and never range over a map.
 #[derive(Default)]
 struct LayerGraph {
-    children: BTreeMap<Option<NodeId>, Vec<NodeId>>,
+    children: IdHashMap<Option<NodeId>, Vec<NodeId>>,
     parents: LayerParents,
-    incoming: BTreeMap<NodeId, Vec<(NodeId, f64)>>,
-    borders: BTreeMap<NodeId, (NodeId, NodeId)>,
+    incoming: IdHashMap<NodeId, Vec<(NodeId, f64)>>,
+    borders: IdHashMap<NodeId, (NodeId, NodeId)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -470,8 +472,8 @@ fn sort_subgraph<C: ConstraintGraph + ?Sized>(
         .get(&parent)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let mut subgraphs = BTreeMap::new();
-    let mut entries = Vec::new();
+    let mut subgraphs = IdHashMap::default();
+    let mut entries = Vec::with_capacity(movable.len());
     for &node in movable {
         if borders.is_some_and(|(left, right)| node == left || node == right) {
             continue;
@@ -808,7 +810,7 @@ fn resolve_conflicts<C: ConstraintGraph + ?Sized>(
         .iter()
         .enumerate()
         .map(|(index, entry)| (entry.nodes[0], index))
-        .collect::<BTreeMap<_, _>>();
+        .collect::<IdHashMap<_, _>>();
     let mut entries = entries
         .into_iter()
         .map(|entry| Conflict {
