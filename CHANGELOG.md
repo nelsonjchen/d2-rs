@@ -12,6 +12,12 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- Sequence diagrams with a root-level `near` object order its edges and shapes
+  as Go does: Go extracts constant-near objects before the sequence layout, so
+  they never take sequence roles or z-indexes.
+- More LaTeX script arguments match mathjax-go: `x^\sin(x)` keeps the
+  function name alone in the script, and unbraced matrix commands, `\hline`
+  and font declarations give Go's error boxes instead of failing the render.
 - TALA routes edges that cross cells of nested grid diagrams against the
   nested grid's restored top label, as Go does after injecting nested
   layouts, instead of the cell placeholder label.

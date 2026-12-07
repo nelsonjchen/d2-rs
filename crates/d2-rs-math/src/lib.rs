@@ -1729,12 +1729,14 @@ impl Parser {
                 let base = children
                     .pop()
                     .unwrap_or_else(|| Atom::Identifier(Vec::new()));
-                let atom = self.attach_scripts(base)?;
+                let mut trailing = Vec::new();
+                let atom = self.attach_script_items(base, false, &mut trailing)?;
                 if cd::first_error(&atom).is_some() {
                     self.index = self.chars.len();
                     return Some(atom);
                 }
                 children.push(atom);
+                children.extend(trailing);
                 continue;
             }
             let autoclose = self
@@ -1803,7 +1805,8 @@ impl Parser {
                     break;
                 }
             }
-            let atom = self.attach_scripts(delivered.pop()?)?;
+            let mut trailing = Vec::new();
+            let atom = self.attach_script_items(delivered.pop()?, false, &mut trailing)?;
             children.extend(delivered);
             if cd::first_error(&atom).is_some() {
                 self.index = self.chars.len();
@@ -1815,6 +1818,7 @@ impl Parser {
                 children.push(Atom::ApplyFunction);
             }
             children.push(atom);
+            children.extend(trailing);
         }
         dots.finish(&mut positions, &mut children);
         // parseRow reports a missing terminator when the input ends first; a
@@ -1928,7 +1932,8 @@ impl Parser {
             .is_some_and(|c| matches!(c, '^' | '_'))
         {
             let marker = self.chars[self.index];
-            let mut result = self.attach_script_items(atom, true)?;
+            let mut trailing = Vec::new();
+            let mut result = self.attach_script_items(atom, true, &mut trailing)?;
             if let Atom::Scripts { sup, .. } = &mut result {
                 if marker == '^' {
                     if let Some(script) = sup.take() {
@@ -1938,7 +1943,7 @@ impl Parser {
                     *sup = Some(Box::new(prime));
                 }
             }
-            return Some(result);
+            return Some(Self::with_script_trailing(result, trailing));
         }
         Some(match atom {
             Atom::Scripts {
@@ -1970,10 +1975,29 @@ impl Parser {
     }
 
     fn attach_scripts(&mut self, atom: Atom) -> Option<Atom> {
-        self.attach_script_items(atom, false)
+        let mut trailing = Vec::new();
+        let atom = self.attach_script_items(atom, false, &mut trailing)?;
+        Some(Self::with_script_trailing(atom, trailing))
     }
 
-    fn attach_script_items(&mut self, atom: Atom, first_only: bool) -> Option<Atom> {
+    // A recipient that holds one node keeps the items PushAll delivers after
+    // a completed script beside it, in source order.
+    fn with_script_trailing(atom: Atom, mut trailing: Vec<Atom>) -> Atom {
+        if trailing.is_empty() {
+            return atom;
+        }
+        trailing.insert(0, atom);
+        Atom::Sequence(trailing)
+    }
+
+    // `trailing` receives the final MML items a script command pushed after
+    // the one SubsupItem accepted; they follow the scripted node in its row.
+    fn attach_script_items(
+        &mut self,
+        atom: Atom,
+        first_only: bool,
+        trailing: &mut Vec<Atom>,
+    ) -> Option<Atom> {
         if !self
             .chars
             .get(self.index)
@@ -2118,6 +2142,16 @@ impl Parser {
                     .into(),
                 ));
             }
+            let missing_open = || {
+                Atom::ErrorDisplay(format!(
+                    "Missing open brace for {}script",
+                    if marker == '_' { "sub" } else { "super" }
+                ))
+            };
+            // script_argument.go: SetFont emits no stack item, so SubsupItem
+            // stays pending while the declaration changes the caller's font.
+            let mut font_declared = false;
+            let mut expression = false;
             let script = loop {
                 while self.chars.get(self.index).is_some_and(Self::prime_space) {
                     self.index += 1;
@@ -2132,7 +2166,49 @@ impl Parser {
                     let start = self.index;
                     self.index += 1;
                     let name = self.capture_control_sequence();
+                    let after_name = self.index;
                     self.index = start;
+                    if !self.ams.borrow().macros.contains_key(&name) {
+                        // script_argument.go: startMatrixBody checks its
+                        // opening argument, then the pending ArrayItem cannot
+                        // fill SubsupItem.
+                        if matches!(
+                            name.as_str(),
+                            "matrix"
+                                | "array"
+                                | "pmatrix"
+                                | "cases"
+                                | "eqalign"
+                                | "eqalignno"
+                                | "leqalignno"
+                        ) || name == "displaylines" && self.paired_definition(&name).is_none()
+                        {
+                            self.index = after_name;
+                            while self.chars.get(self.index).is_some_and(|c| {
+                                *c == '\u{feff}' || (*c != '\u{85}' && c.is_whitespace())
+                            }) {
+                                self.index += 1;
+                            }
+                            if self.index == self.chars.len() {
+                                return Some(Atom::ErrorDisplay(format!(
+                                    "Missing argument for \\{name}"
+                                )));
+                            }
+                            return Some(missing_open());
+                        }
+                        if declaration_fonts::declaration(&name) {
+                            self.index = after_name;
+                            font_declared = true;
+                            continue;
+                        }
+                        // array_rules.go: a rule command dispatched for a
+                        // pending SubsupItem is never at the start of a row.
+                        if matches!(name.as_str(), "hline" | "hdashline") {
+                            self.index = self.chars.len();
+                            return Some(Atom::ErrorDisplay(format!("Misplaced \\{name}")));
+                        }
+                        expression = physics::is_function(&name);
+                    }
                     // script_argument.go: SetSize and SetStyle push stack items
                     // that a pending SubsupItem cannot accept without a group.
                     if self.paired_definition(&name).is_none()
@@ -2198,6 +2274,11 @@ impl Parser {
                     }
                     script
                 };
+                if font_declared {
+                    // The declared font also scopes the rest of the caller's
+                    // row; that success path is outside the translated surface.
+                    return None;
+                }
                 if self.command_position.take().is_some() {
                     return Some(Atom::ErrorDisplay(format!(
                         "Missing open brace for {}script",
@@ -2221,12 +2302,26 @@ impl Parser {
                 self.index = self.chars.len();
                 return Some(script);
             }
+            // script_argument.go: SubsupItem accepts the first final MML item
+            // of physics_handlers.go Expression; PushAll delivers its
+            // ApplyFunction and fenced argument to the row afterwards.
+            let script = match script {
+                Atom::Sequence(mut items)
+                    if expression
+                        && items.len() == 3
+                        && matches!(items[1], Atom::ApplyFunction) =>
+                {
+                    *trailing = items.split_off(1);
+                    items.pop()?
+                }
+                script => script,
+            };
             if marker == '_' {
                 sub = Some(Box::new(script));
             } else {
                 sup = Some(Box::new(script));
             }
-            if first_only {
+            if first_only || !trailing.is_empty() {
                 break;
             }
         }
@@ -2239,17 +2334,17 @@ impl Parser {
             {
                 let [empty_sub, empty_sup] = multiscripts::empty_pair();
                 *post = Some([sub.unwrap_or(empty_sub), sup.unwrap_or(empty_sup)]);
-                return Some(atom);
+            } else {
+                atom = Atom::Scripts {
+                    eager: true,
+                    leading_space: 0.,
+                    accent,
+                    limits,
+                    base: Box::new(atom),
+                    sub,
+                    sup,
+                };
             }
-            atom = Atom::Scripts {
-                eager: true,
-                leading_space: 0.,
-                accent,
-                limits,
-                base: Box::new(atom),
-                sub,
-                sup,
-            };
         }
         Some(atom)
     }

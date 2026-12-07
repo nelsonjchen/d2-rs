@@ -586,8 +586,27 @@ fn sequence_top_child(graph: &Graph, id: NodeId) -> Option<NodeId> {
     Some(top)
 }
 
+/// d2layouts.NestedGraphInfo: LayoutNested extracts a root-level constant-near
+/// object, with its descendants and every edge that touches them, before the
+/// root sequence layout runs. Those objects and cross-graph edges never receive
+/// a sequence role, so they keep ZIndex 0.
+fn root_sequence_constant_near_extracted(graph: &Graph, id: NodeId) -> bool {
+    if !graph.root_sequence_diagram || outer_sequence_scope(graph, id).is_some() {
+        return false;
+    }
+    let mut top = id;
+    while let Some(parent) = graph.node(top).and_then(|node| node.parent) {
+        top = parent;
+    }
+    graph
+        .node(top)
+        .is_some_and(|node| node.canvas_position.is_some())
+}
+
 fn sequence_shape_z_index(graph: &Graph, id: NodeId) -> i32 {
-    if is_nested_sequence_grid_descendant(graph, id) {
+    if is_nested_sequence_grid_descendant(graph, id)
+        || root_sequence_constant_near_extracted(graph, id)
+    {
         return 0;
     }
     if sequence_top_child(graph, id).is_some_and(|top| is_sequence_group_like(graph, top)) {
@@ -634,6 +653,11 @@ fn sequence_connection_z_index(graph: &Graph, edge: &d2_rs_core::Edge) -> i32 {
     let scope = outer_sequence_scope(graph, edge.source);
     if scope != outer_sequence_scope(graph, edge.target)
         || (scope.is_none() && !graph.root_sequence_diagram)
+    {
+        return 0;
+    }
+    if root_sequence_constant_near_extracted(graph, edge.source)
+        || root_sequence_constant_near_extracted(graph, edge.target)
     {
         return 0;
     }
@@ -710,6 +734,7 @@ fn is_sequence_note_like(graph: &Graph, node_id: NodeId) -> bool {
     has_sequence_note_fill(graph, node_id)
         && graph.node(node_id).and_then(|node| node.parent) != outer_sequence_scope(graph, node_id)
         && !is_nested_sequence_grid_descendant(graph, node_id)
+        && !root_sequence_constant_near_extracted(graph, node_id)
 }
 
 /// Grid scopes are extracted and laid out separately from the sequence pass.
@@ -1946,7 +1971,8 @@ fn sequence_actor_ids(graph: &Graph, scope: Option<NodeId>) -> Vec<NodeId> {
         .filter_map(|(id, node)| {
             (node.parent == scope
                 && !graph.is_sequence_diagram(id)
-                && !is_sequence_group_like(graph, id))
+                && !is_sequence_group_like(graph, id)
+                && !root_sequence_constant_near_extracted(graph, id))
             .then_some(id)
         })
         .collect()
@@ -2077,6 +2103,7 @@ fn is_sequence_span_like(graph: &Graph, id: NodeId) -> bool {
     if top_child == id
         || is_sequence_group_like(graph, top_child)
         || is_nested_sequence_grid_descendant(graph, id)
+        || root_sequence_constant_near_extracted(graph, id)
         || sequence_reinjected_root(graph, id)
     {
         return false;
@@ -6375,6 +6402,54 @@ mod tests {
             super::target_shape_for_node(&graph, note),
             Some(ShapeKind::Page)
         );
+    }
+
+    #[test]
+    fn root_sequence_constant_near_objects_keep_ordinary_roles() {
+        let size = Size {
+            width: 100.0,
+            height: 66.0,
+        };
+        let mut graph = Graph {
+            root_sequence_diagram: true,
+            ..Graph::default()
+        };
+        let near = graph.add_node(Node {
+            canvas_position: Some(d2_rs_core::CanvasPosition::TopLeft),
+            ..Node::new("a", size)
+        });
+        let near_child = graph.add_node(Node {
+            parent: Some(near),
+            ..Node::new("a.x", size)
+        });
+        let actor = graph.add_node(Node::new("b", size));
+        let span = graph.add_node(Node {
+            parent: Some(actor),
+            ..Node::new("b.x", size)
+        });
+        let other = graph.add_node(Node::new("c", size));
+        let edge = |source, target| d2_rs_core::Edge { source, target };
+        graph.add_edge(edge(span, other));
+
+        // LayoutNested extracts the constant-near object with its descendants
+        // and incident edges before d2sequence assigns message, span or note
+        // roles, so they sort below LIFELINE_Z_INDEX.
+        for (source, target) in [(near, actor), (actor, near_child), (near, near_child)] {
+            assert_eq!(
+                super::sequence_connection_z_index(&graph, &edge(source, target)),
+                0
+            );
+        }
+        assert_eq!(
+            super::sequence_connection_z_index(&graph, &edge(actor, other)),
+            4
+        );
+        assert!(!super::is_sequence_span_like(&graph, near_child));
+        assert!(!super::is_sequence_note_like(&graph, near_child));
+        assert_eq!(super::sequence_shape_z_index(&graph, near_child), 0);
+        assert!(super::is_sequence_span_like(&graph, span));
+        assert_eq!(super::sequence_shape_z_index(&graph, span), 2);
+        assert_eq!(super::sequence_actor_ids(&graph, None), vec![actor, other]);
     }
 
     #[test]

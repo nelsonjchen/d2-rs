@@ -422,4 +422,53 @@ mod tests {
             assert!(svg.contains(message), "{expression}");
         }
     }
+
+    #[test]
+    fn script_arguments_reject_matrix_rule_and_declared_font_items() {
+        for (expression, message) in [
+            (r"x^\pmatrix{a}", "Missing open brace for superscript"),
+            (r"x_\cases{a&b}", "Missing open brace for subscript"),
+            (r"x^\matrix a", "Missing open brace for superscript"),
+            (r"x^\displaylines{a}", "Missing open brace for superscript"),
+            (r"x^\pmatrix", "Missing argument for \\pmatrix"),
+            (r"x^\hline y", "Misplaced \\hline"),
+            (r"x_\hdashline y", "Misplaced \\hdashline"),
+            (r"\begin{array}{c}^\hline a\end{array}", "Misplaced \\hline"),
+            (r"x^\bf\\y", "Missing open brace for superscript"),
+            (r"x_\rm\cr y", "Missing open brace for subscript"),
+            (r"x^\bf\pmatrix{a}", "Missing open brace for superscript"),
+            (r"x^\bf\hline y", "Misplaced \\hline"),
+            (r"x^\bf", "Missing superscript or subscript argument"),
+        ] {
+            let svg = render_exact(expression).unwrap();
+            assert!(svg.contains(message), "{expression}");
+        }
+    }
+
+    #[test]
+    fn script_argument_takes_only_the_function_of_an_applied_expression() {
+        for expression in [r"x^\sin(x)", r"x_\cos[2](y)", r"x_1^\tr (x)"] {
+            let svg = render_exact(expression).unwrap();
+            let doc = roxmltree::Document::parse(&svg).unwrap();
+            let kind = |n: roxmltree::Node<'_, '_>| n.attribute("data-mml-node").map(str::to_owned);
+            let scripts = doc
+                .descendants()
+                .find(|n| {
+                    matches!(
+                        n.attribute("data-mml-node"),
+                        Some("msup" | "msub" | "msubsup")
+                    ) && n.descendants().any(|c| kind(c).as_deref() == Some("mi"))
+                        && n.parent()
+                            .is_some_and(|p| p.children().filter(|c| c.is_element()).count() == 3)
+                })
+                .unwrap_or_else(|| panic!("{expression}"));
+            assert!(
+                scripts
+                    .children()
+                    .filter(|c| c.is_element())
+                    .all(|c| kind(c).as_deref() != Some("mrow")),
+                "{expression}"
+            );
+        }
+    }
 }
