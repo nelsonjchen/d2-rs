@@ -45,6 +45,33 @@ fn legacy_object_order_rejects_compile_errors_as_bad_requests() {
 }
 
 #[test]
+fn legacy_elk_graph_names_edges_with_their_absolute_ids() {
+    // d2elklayout.ConvertGraph uses Edge.AbsID (wasm.go:231): the common
+    // scope moves outside the parentheses and the authored arrow is kept.
+    let request = serde_json::json!({"fs": {"index":
+        "c: {d; e: {f}}\nc.d -> c.e.f\na <- b\na -- b\na -> b\na -> b\nc.d -> x\n"
+    }});
+    let value = response(get_elk_graph(Some(request.to_string())));
+    let ids: Vec<_> = value["data"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| edge["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "c.(d -> e.f)[0]",
+            "(a <- b)[0]",
+            "(a -- b)[0]",
+            "(a -> b)[0]",
+            "(a -> b)[1]",
+            "(c.d -> x)[0]",
+        ]
+    );
+}
+
+#[test]
 fn legacy_elk_graph_rejects_compile_errors_as_bad_requests() {
     for source in [
         "a: {shape: invalid}",

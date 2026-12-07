@@ -12,6 +12,11 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- @d2-rs/wasm matches d2js on more of its API: `validate()` returns compiler
+  source warnings, `renderSVG` honors `animateDuration` for linked-layer zoom,
+  `compile()` groups class lassos and marks caption cues as Go's exporter does
+  and omits `layoutContinuity` after an intervening layer, `getELKGraph` uses
+  absolute edge ids, and `animateInterval` accepts values above 2^31-1.
 - PNG, GIF and PDF exports of v2 sequence diagrams (`shape: sequence-diagram`)
   now draw frames, frame titles, message numbering, lifeline label gaps and
   code notes as Go does; only SVG matched before.

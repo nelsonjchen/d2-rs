@@ -609,12 +609,10 @@ fn render_option_fields(options: &Map<String, Value>) -> Map<String, Value> {
 }
 
 pub(super) fn validate_interval(value: Option<&Value>) -> Result<(), String> {
-    // d2js/d2wasm/functions.go validateAnimateInterval. That file is
-    // js/wasm, where int is 32-bit, so math.MaxInt is 2147483647.
-    if value
-        .and_then(Value::as_i64)
-        .is_some_and(|ms| ms < 0 || ms > i32::MAX as i64)
-    {
+    // d2js/d2wasm/functions.go validateAnimateInterval. Go's js/wasm port
+    // has a 64-bit int, so an int64 interval never exceeds math.MaxInt and
+    // only a negative one is rejected.
+    if value.and_then(Value::as_i64).is_some_and(|ms| ms < 0) {
         return Err("animateInterval must be non-negative and fit in the supported range".into());
     }
     Ok(())
@@ -821,17 +819,20 @@ mod tests {
         }
     }
     #[test]
-    fn animate_interval_rejects_wasm_int_overflow() {
-        // js/wasm math.MaxInt is 2147483647 (d2js/d2wasm/functions.go:278).
+    fn animate_interval_rejects_only_negative_values() {
+        // Go's js/wasm int is 64-bit: math.MaxInt is the int64 maximum in
+        // validateAnimateInterval (d2js/d2wasm/functions.go), and the pinned
+        // d2js accepts 2147483648 and 2^53.
         assert!(super::validate_interval(None).is_ok());
         assert!(super::validate_interval(Some(&json!(0))).is_ok());
         assert!(super::validate_interval(Some(&json!(i32::MAX as i64))).is_ok());
-        let err = super::validate_interval(Some(&json!(i32::MAX as i64 + 1))).unwrap_err();
+        assert!(super::validate_interval(Some(&json!(i32::MAX as i64 + 1))).is_ok());
+        assert!(super::validate_interval(Some(&json!(1_i64 << 53))).is_ok());
+        assert!(super::validate_interval(Some(&json!(i64::MAX))).is_ok());
         assert_eq!(
-            err,
+            super::validate_interval(Some(&json!(-1))).unwrap_err(),
             "animateInterval must be non-negative and fit in the supported range"
         );
-        assert!(super::validate_interval(Some(&json!(-1))).is_err());
     }
 
     #[test]

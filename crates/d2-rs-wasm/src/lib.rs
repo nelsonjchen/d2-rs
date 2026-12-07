@@ -231,6 +231,7 @@ pub fn route_edges_d2_json_with_cancellation(
         .map_err(js_error)
 }
 
+mod exported_annotations;
 mod public_compile_request;
 mod public_render_options;
 mod source_compile_error;
@@ -835,36 +836,13 @@ fn legacy_elk_graph(
         .filter(|(_, node)| node.parent.is_none())
         .map(|(id, _)| legacy_elk_node(graph, labels, styles, &mut prepared, id))
         .collect();
-    let mut edge_counts = BTreeMap::<(Option<String>, String, String), usize>::new();
     let edges = graph
         .edges()
         .filter_map(|(id, edge)| {
-            let source = graph.node(edge.source)?.external_id.clone();
-            let target = graph.node(edge.target)?.external_id.clone();
-            let parent = graph
-                .node(edge.source)
-                .and_then(|node| node.parent)
-                .filter(|parent| {
-                    graph.node(edge.target).and_then(|node| node.parent) == Some(*parent)
-                })
-                .and_then(|parent| graph.node(parent).map(|node| node.external_id.clone()));
-            let source_local = parent
-                .as_deref()
-                .and_then(|prefix| source.strip_prefix(&format!("{prefix}.")))
-                .unwrap_or(&source)
-                .to_owned();
-            let target_local = parent
-                .as_deref()
-                .and_then(|prefix| target.strip_prefix(&format!("{prefix}.")))
-                .unwrap_or(&target)
-                .to_owned();
-            let pair = (parent.clone(), source_local.clone(), target_local.clone());
-            let ordinal = edge_counts.entry(pair).or_default();
-            let local_id = format!("({source_local} -> {target_local})[{ordinal}]");
-            let edge_id = parent
-                .map(|prefix| format!("{prefix}.{local_id}"))
-                .unwrap_or(local_id);
-            *ordinal += 1;
+            // ConvertGraph names each edge with Edge.AbsID: the common scope,
+            // the authored arrow and the equivalent-edge index
+            // (d2elklayout/wasm.go:231).
+            let edge_id = d2_rs_core::edge_abs_id(graph, id)?;
             let labels = graph
                 .edge_label(id)
                 .filter(|label| !label.text.is_empty())
@@ -2059,18 +2037,46 @@ fn validate_d2_public_request_json_impl(request_json: &str) -> Result<String, St
         },
     )
     .map_err(|error| error.to_string())?;
+    // d2compiler.Compile returns an IR error before emitWarnings runs, so the
+    // report then carries no warnings (compile.go:107, validate.go:74-78).
     if !compiler.errors.is_empty() {
         return validation_report(&compiler.errors, &[]);
     }
+    // CheckSourceWarnings leaves out board links reached through globs or classes.
+    let checked = compiler
+        .warnings
+        .iter()
+        .filter(|warning| !warning.omit_on_check);
     match compiler.validate_graph_materialization(root) {
-        Ok(()) => validation_report(
-            &[],
-            &compiler
+        Ok(()) => {
+            let grid_warnings = compiler
                 .grid_gap_warnings(root, &ast)
-                .map_err(|error| error.to_string())?,
-        ),
+                .map_err(|error| error.to_string())?;
+            let warnings: Vec<_> = checked.chain(&grid_warnings).collect();
+            validation_report(&[], &warnings)
+        }
         Err(compiler::GraphCompileError::InvalidAttributes(errors)) => {
-            validation_report(&errors, &[])
+            // emitWarnings with graph errors keeps the findings established by
+            // the compiled IR and authored literals, minus those whose source
+            // overlaps a graph error (d2compiler/warnings.go:146-183).
+            let warnings: Vec<_> = checked
+                .filter(|warning| {
+                    matches!(
+                        warning.code.as_str(),
+                        "contradictory-glob-filters"
+                            | "overwritten-style"
+                            | "deprecated-sequence-diagram"
+                            | "deprecated-shape-name"
+                            | "deprecated-constraint-name"
+                            | "deprecated-config-key"
+                    ) && !errors.iter().any(|error| {
+                        error.range.path == warning.range.path
+                            && error.range.start.byte < warning.range.end.byte
+                            && warning.range.start.byte < error.range.end.byte
+                    })
+                })
+                .collect();
+            validation_report(&errors, &warnings)
         }
         Err(error) => Err(error.to_string()),
     }
@@ -2078,7 +2084,7 @@ fn validate_d2_public_request_json_impl(request_json: &str) -> Result<String, St
 
 fn validation_report(
     errors: &[d2_rs_core::ast::Error],
-    warnings: &[compiler::SourceWarning],
+    warnings: &[&compiler::SourceWarning],
 ) -> Result<String, String> {
     let mut diagnostics: Vec<ValidationDiagnostic> = errors
         .iter()
@@ -2522,6 +2528,14 @@ fn render_public_source_svg(
             .unwrap_or(&default_options),
         layout.4.as_ref(),
     );
+    // d2wasm.RenderSVG renders the compiled root with its Config, and
+    // d2animate.LayerDuration reads the linked-layer transition from there
+    // (functions.go:253, layer_zoom.go:16). The compile override replaces
+    // the authored duration.
+    let layer_duration_ms = options
+        .animate_duration
+        .or_else(|| layout.4.as_ref().and_then(|config| config.animate_duration))
+        .unwrap_or(0);
     let mut root =
         target_diagram_metadata(&layout, tween.as_ref(), options, target, &context, true)?;
     drop(tween);
@@ -2618,12 +2632,13 @@ fn render_public_source_svg(
             transitions.as_ref(),
             render_options,
             fonts,
+            layer_duration_ms,
         )
         .map(Some)
         .map_err(SourceCompileError::from);
     }
     if let Some(fonts) = fonts {
-        return target_render::render_compiled(&diagram, render_options, fonts)
+        return target_render::render_compiled(&diagram, render_options, fonts, layer_duration_ms)
             .map(Some)
             .map_err(SourceCompileError::from);
     }
@@ -2645,6 +2660,7 @@ fn render_source_with_nonfinite_ratio(
     transitions: Option<&d2_rs_render::BoardTransitions>,
     render_options: serde_json::Map<String, serde_json::Value>,
     fonts: Option<CustomFonts>,
+    layer_duration_ms: i64,
 ) -> Result<String, String> {
     let encoded =
         serde_json::from_str::<serde_json::Value>(diagram).map_err(|error| error.to_string())?;
@@ -2657,6 +2673,7 @@ fn render_source_with_nonfinite_ratio(
         render_options,
         fonts,
         encoded.get("customFonts"),
+        layer_duration_ms,
     )
 }
 
@@ -3058,27 +3075,33 @@ fn target_diagram_metadata(
         let shapes = d2_rs_render::target_shapes_metadata(graph, layout, labels, styles)
             .map_err(target_shape_encoding_error)?;
         let mut indices = vec![None; graph.nodes.len()];
-        let mut encoded = Vec::with_capacity(shapes.len());
+        let mut published = Vec::with_capacity(shapes.len());
         for shape in shapes {
             let node = shape["id"]
                 .as_str()
                 .and_then(|id| nodes_by_id.get(id).copied());
             if let Some((id, _)) = node {
-                indices[id.0 as usize] = Some(encoded.len());
+                indices[id.0 as usize] = Some(published.len());
             }
-            encoded.push(encode_shape(shape, node)?);
+            published.push((shape, node));
         }
-        (encoded, Some(indices))
+        (published, Some(indices))
     } else {
-        let mut encoded = Vec::with_capacity(graph.nodes.len());
+        let mut published = Vec::with_capacity(graph.nodes.len());
         for (id, node) in graph.nodes() {
             let shape = d2_rs_render::target_shape_metadata(graph, layout, labels, styles, id)
                 .map_err(target_shape_encoding_error)?
                 .ok_or_else(|| "missing target shape".to_owned())?;
-            encoded.push(encode_shape(shape, Some((id, node)))?);
+            published.push((shape, Some((id, node))));
         }
-        (encoded, None)
+        (published, None)
     };
+    let mut node_shapes = node_shapes;
+    exported_annotations::finish(graph, &mut node_shapes);
+    let node_shapes = node_shapes
+        .into_iter()
+        .map(|(shape, node)| encode_shape(shape, node))
+        .collect::<Result<Vec<_>, String>>()?;
     let (board_name, root_label, is_root) =
         source_board_metadata_in(board_compiler, *board_root, target)?;
     let source_config = config.as_ref();
@@ -3906,9 +3929,14 @@ impl TargetDiagramMetadata {
         if let Some(canvas) = &self.canvas {
             map.serialize_entry("canvas", canvas)?;
         }
-        // Set by TALA's board continuation (compileBoard) or by the
-        // transition sampler, which reads the same graph flag.
-        if self.layout_continuity || self.transitions.layout_continuity {
+        // Set by TALA's board continuation (compileBoard). The transition
+        // sampler starts from that flag and then owns it: a scenario whose
+        // parent is no longer on screen loses it (d2lib/grid_steps.go:68-85).
+        let layout_continuity = match self.transitions.is_folder_only {
+            Some(_) => self.transitions.layout_continuity,
+            None => self.layout_continuity,
+        };
+        if layout_continuity {
             map.serialize_entry("layoutContinuity", &true)?;
         }
         if let Some(config) = &self.diagram_config {
@@ -6942,6 +6970,131 @@ mod public_compile_motion_tests {
     }
 
     #[test]
+    fn public_render_svg_keeps_the_linked_layer_transition() {
+        // d2wasm.RenderSVG renders the compiled root with its Config, where
+        // d2animate.LayerDuration finds animate-duration (functions.go
+        // RenderSVG and render), from the request or from the source.
+        let render = |config: &str, options: serde_json::Value| {
+            let request = serde_json::json!({
+                "fs": {"index": format!("{config}a: {{link: layers.l}}\nlayers: {{l: {{b}}}}\n")},
+                "options": options,
+            });
+            render_d2_public_request_svg_impl(&request.to_string())
+                .unwrap()
+                .unwrap()
+        };
+        let cut = render(
+            "",
+            serde_json::json!({"target": "*", "animateInterval": 1000}),
+        );
+        let requested = render(
+            "",
+            serde_json::json!({"target": "*", "animateInterval": 1000, "animateDuration": 300}),
+        );
+        assert!(
+            requested != cut,
+            "animateDuration did not reach the renderer"
+        );
+        let authored = "vars: {d2-config: {animate-duration: 300}}\n";
+        let configured = render(
+            authored,
+            serde_json::json!({"target": "*", "animateInterval": 1000}),
+        );
+        let overridden = render(
+            authored,
+            serde_json::json!({"target": "*", "animateInterval": 1000, "animateDuration": 0}),
+        );
+        assert!(
+            configured != overridden,
+            "animate-duration did not reach the renderer"
+        );
+    }
+
+    #[test]
+    fn sampled_scenario_loses_continuity_when_a_layer_intervenes() {
+        // d2lib sampleBoardTransitions clears a scenario's LayoutContinuity
+        // when a layer was shown after its parent (grid_steps.go:68-85).
+        let continued = |source: &str| -> Vec<String> {
+            let response = compile_with(
+                source,
+                serde_json::json!({
+                    "layout": "tala", "target": "*", "animateInterval": 900, "animateDuration": 200,
+                }),
+            );
+            let mut boards = Vec::new();
+            collect(&response, &mut boards, &|fields| {
+                fields.get("layoutContinuity") == Some(&serde_json::json!(true))
+                    && !fields.contains_key("tweenFrames")
+            });
+            let mut names: Vec<_> = boards
+                .iter()
+                .filter_map(|board| board["name"].as_str().map(str::to_owned))
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        assert_eq!(
+            continued(
+                "a -> b\nlayers: {l1: {c -> d}}\nscenarios: {s1: {a.style.fill: red}}\nsteps: {st1: {b -> c}}\n"
+            ),
+            ["st1"]
+        );
+        assert_eq!(
+            continued("a -> b\nscenarios: {s1: {a.style.fill: red}}\n"),
+            ["s1"]
+        );
+    }
+
+    #[test]
+    fn compile_joins_class_lassos_and_marks_caption_cues() {
+        // d2exporter.Export runs groupLassos and then marks the shapes a
+        // caption names (export.go:39-78, 152-173).
+        let marks = |source: &str| -> Vec<(String, serde_json::Value)> {
+            let response = compile_with(source, serde_json::json!({}));
+            let mut shapes = Vec::new();
+            collect(&response, &mut shapes, &|fields| {
+                fields.contains_key("pos") && fields.get("id").is_some_and(|id| id != "")
+            });
+            let mut marks: Vec<_> = shapes
+                .iter()
+                .map(|shape| {
+                    let mut mark = shape.get("annotation").cloned().unwrap_or_default();
+                    if let Some(fields) = mark.as_object_mut() {
+                        fields.retain(|key, _| !key.starts_with("label"));
+                    }
+                    (shape["id"].as_str().unwrap().to_owned(), mark)
+                })
+                .collect();
+            marks.sort_by(|a, b| a.0.cmp(&b.0));
+            marks.dedup();
+            marks
+        };
+        assert_eq!(
+            marks(
+                "classes: {async: {annotation: note {shape: lasso}}}\n\
+                 q: {class: async}\nw: {class: async}\nq -> w\n"
+            ),
+            [
+                (
+                    "q".to_owned(),
+                    serde_json::json!({"shape": "lasso", "members": ["w"]})
+                ),
+                ("w".to_owned(), serde_json::Value::Null),
+            ]
+        );
+        assert_eq!(
+            marks("a -> b\nc: {d}\nannotation: |md Ask [a](a), then [c](c). |\n"),
+            [
+                ("a".to_owned(), serde_json::json!({"shape": "circle"})),
+                ("b".to_owned(), serde_json::Value::Null),
+                ("c".to_owned(), serde_json::json!({"shape": "brace"})),
+                ("c.d".to_owned(), serde_json::Value::Null),
+            ]
+        );
+    }
+
+    #[test]
     fn public_compile_replays_geometry_along_the_board_chain() {
         // d2wasm compiles with LayoutReuse (functions.go:292). ELK's
         // self-loop label move reads the border radius, which the layout
@@ -7308,6 +7461,74 @@ mod public_validate_tests {
         let cafe = report(serde_json::json!({"fs": {"index": "café.style.opacity: 2\n"}})).unwrap();
         assert_eq!(cafe["diagnostics"][0]["column"], 21);
         assert_eq!(cafe["diagnostics"][0]["end_column"], 22);
+    }
+
+    #[test]
+    fn validate_reports_source_warnings() {
+        // d2compiler.Validate sets CheckSourceWarnings and collects what
+        // emitWarnings delivers (validate.go:73-78).
+        let codes = |report: &serde_json::Value| -> Vec<(String, i64)> {
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("error")
+                            .to_owned(),
+                        diagnostic["line"].as_i64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            report(serde_json::json!({"fs": {"index": "t: {shape: sql_table}\n"}})).unwrap(),
+            serde_json::json!({
+                "format_version": "1.0",
+                "valid": true,
+                "error_count": 0,
+                "warning_count": 1,
+                "diagnostics": [{
+                    "severity": "warning",
+                    "code": "deprecated-shape-name",
+                    "file": "index",
+                    "line": 1,
+                    "column": 12,
+                    "end_line": 1,
+                    "end_column": 21,
+                    "message": "shape \"sql_table\" is deprecated and will be removed in D2 1.0. Use \"sql-table\" instead."
+                }]
+            })
+        );
+        // Graph errors keep the deprecations that do not overlap them
+        // (d2compiler/warnings.go:146-183).
+        let mixed = report(serde_json::json!({"fs": {"index":
+            "a: {shape: sql_table; near: zzz}\nb.shape: stored_data\nb.near: nope\nc: {shape: sql_table}\n"
+        }}))
+        .unwrap();
+        assert_eq!(mixed["valid"], false);
+        assert_eq!(mixed["error_count"], 2);
+        assert_eq!(mixed["warning_count"], 3);
+        assert_eq!(
+            codes(&mixed),
+            [
+                ("deprecated-shape-name".to_owned(), 1),
+                ("error".to_owned(), 1),
+                ("deprecated-shape-name".to_owned(), 2),
+                ("error".to_owned(), 3),
+                ("deprecated-shape-name".to_owned(), 4),
+            ]
+        );
+        // An IR error returns before emitWarnings runs.
+        let failed = report(serde_json::json!({"fs": {"index":
+            "a: {shape: sql_table}\nb: @missing\n"
+        }}))
+        .unwrap();
+        assert_eq!(failed["warning_count"], 0);
+        assert_eq!(codes(&failed), [("error".to_owned(), 2)]);
     }
 
     #[test]

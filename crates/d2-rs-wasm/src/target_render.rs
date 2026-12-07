@@ -19,6 +19,7 @@ pub(super) fn render_compiled(
     diagram_json: &str,
     options: Map<String, Value>,
     fonts: CustomFonts,
+    layer_duration_ms: i64,
 ) -> Result<String, String> {
     // Serde wrote this diagram from compiler-owned records. Only the target
     // projection needs decoding. Request options and fonts already passed
@@ -28,7 +29,19 @@ pub(super) fn render_compiled(
     if !fonts.regular.is_empty() {
         public_compile_request::register_fonts_and_initialize_ruler(&fonts)?;
     }
-    render_prepared(diagram, options, Map::new(), fonts).map_err(|error| error.message)
+    render_prepared(diagram, options, source_config(layer_duration_ms), fonts)
+        .map_err(|error| error.message)
+}
+
+// Source projection has already resolved every render option held by the
+// saved Config. The linked-layer transition duration is not a render option:
+// d2wasm.render reads it from the root Config alone (functions.go:729).
+fn source_config(layer_duration_ms: i64) -> Map<String, Value> {
+    let mut config = Map::new();
+    if layer_duration_ms != 0 {
+        config.insert("animateDuration".to_owned(), layer_duration_ms.into());
+    }
+    config
 }
 
 // The normal source path decodes its own JSON projection. When a ratio
@@ -39,6 +52,7 @@ pub(super) fn render_compiled_diagram(
     options: Map<String, Value>,
     fonts: Option<CustomFonts>,
     source_fonts: Option<&Value>,
+    layer_duration_ms: i64,
 ) -> Result<String, String> {
     let fonts = if let Some(fonts) = fonts {
         if !fonts.regular.is_empty() {
@@ -48,8 +62,8 @@ pub(super) fn render_compiled_diagram(
     } else {
         public_compile_request::render_source_font_snapshot(source_fonts)?
     };
-    // Source projection has already resolved every render config field.
-    render_prepared(diagram, options, Map::new(), fonts).map_err(|error| error.message)
+    render_prepared(diagram, options, source_config(layer_duration_ms), fonts)
+        .map_err(|error| error.message)
 }
 
 /// Private source target transport for cloud ratios outside the JSON number
