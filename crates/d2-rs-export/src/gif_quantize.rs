@@ -438,8 +438,7 @@ pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {
     // flat and few-color regions skip the search and the diffusion.
     const EXACT_BITS: u32 = 9;
     let mut exact_memo = vec![(0_u32, EMPTY); 1 << EXACT_BITS];
-    let exact_slot =
-        |color: u32| (color.wrapping_mul(0x9e37_79b1) >> (32 - EXACT_BITS)) as usize;
+    let exact_slot = |color: u32| (color.wrapping_mul(0x9e37_79b1) >> (32 - EXACT_BITS)) as usize;
     // The most recent exact color, checked before the memo.
     let mut last_exact = (0_u32, EMPTY);
     let width = usize::from(source_width);

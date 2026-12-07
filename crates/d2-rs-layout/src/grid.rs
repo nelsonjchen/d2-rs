@@ -2895,8 +2895,8 @@ fn route_unshifted(
         }
         for endpoint in [edge.source, edge.target] {
             local.boxes.entry(endpoint).or_insert_with(|| {
-                if let Some(shape) = super::sequence::routing_shape(graph, endpoint)
-                    .filter(|_| sequence_shapes)
+                if let Some(shape) =
+                    super::sequence::routing_shape(graph, endpoint).filter(|_| sequence_shapes)
                 {
                     route_graph.to_mut().nodes[endpoint.0 as usize].shape = shape;
                 }

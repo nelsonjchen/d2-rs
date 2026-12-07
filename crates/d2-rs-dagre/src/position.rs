@@ -70,9 +70,7 @@ pub(super) fn coordinates(model: &BkModel, node_sep: f64, edge_sep: f64) -> BTre
                     .or_else(|| {
                         // translateGraph measures original nodes, label dummies,
                         // and container borders after restoring the self-edge labels.
-                        span.filter(|&span| {
-                            original || span > 0.0 || compound_lefts.contains(&id)
-                        })
+                        span.filter(|&span| original || span > 0.0 || compound_lefts.contains(&id))
                     });
             PositionNode {
                 #[cfg(feature = "diagnostic-traces")]
