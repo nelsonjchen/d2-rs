@@ -289,6 +289,15 @@ pub(super) fn compile(
     files: &ImageLocalFiles,
     root: Shared<ast::Map>,
 ) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), CompileFailure> {
+    compile_checked(files, root, None)
+}
+
+/// `checks` is Go CompileOptions.CheckSourceWarnings with its opt-in rules.
+fn compile_checked(
+    files: &ImageLocalFiles,
+    root: Shared<ast::Map>,
+    checks: Option<compiler::SourceCheckOptions>,
+) -> Result<(compiler::Compiler, d2_rs_core::ir::NodeId), CompileFailure> {
     let files = files.clone();
     let import_opener: super::super::ImportOpener = Box::new(move |name| {
         let mut input = BufReader::new(open_source(&files, Path::new(name))?);
@@ -305,16 +314,19 @@ pub(super) fn compile(
     });
     let context = super::super::watch::active_cancellation_token()
         .map(|token| Box::new(move || token.error()) as compiler::CompileContext);
-    let (mut compiled, root) = compiler::compile_ir_with_import_resolver(
-        root,
-        compiler::CompileOptions {
-            import_opener: Some(import_opener),
-            utf16_positions: false,
-        },
-        compiler::CompileLimits::default(),
-        context,
-        Some(Box::new(compiler::imports::native_import_path)),
-    )
+    let options = compiler::CompileOptions {
+        import_opener: Some(import_opener),
+        utf16_positions: false,
+    };
+    let limits = compiler::CompileLimits::default();
+    let resolver: Option<compiler::imports::ImportPathResolver> =
+        Some(Box::new(compiler::imports::native_import_path));
+    let (mut compiled, root) = match checks {
+        Some(checks) => compiler::compile_ir_with_source_checks(
+            root, options, limits, context, resolver, checks,
+        ),
+        None => compiler::compile_ir_with_import_resolver(root, options, limits, context, resolver),
+    }
     .map_err(|error| CompileFailure::Other(error.to_string()))?;
     if let Some(error) = compiled.context_error.take() {
         return Err(CompileFailure::Other(error.to_string()));
@@ -333,8 +345,13 @@ pub(super) fn compile(
 pub(super) fn check(files: &ImageLocalFiles, args: &Value) -> Value {
     // mcp_check.go compiles with CheckSourceWarnings, the setting d2 validate
     // uses, and reports each warning its handler receives. The opt-in rules
-    // (EnableWarning) have no catalog in this compiler, so a schema-valid warn
-    // or layout adds nothing. Do not reimplement the rules here.
+    // (EnableWarning) run in the compiler; a schema-valid layout adds nothing.
+    let mut checks = compiler::SourceCheckOptions::default();
+    for name in args["warn"].as_array().into_iter().flatten() {
+        if let Some(Err(message)) = name.as_str().map(|name| checks.enable(name)) {
+            return failure(message);
+        }
+    }
     let source = match resolve(files, args) {
         Ok(source) => source,
         Err(error) => return failure(error),
@@ -349,19 +366,20 @@ pub(super) fn check(files: &ImageLocalFiles, args: &Value) -> Value {
         info["changed"] = json!(formatted != source.bytes);
         info["formatted"] = json!(String::from_utf8_lossy(&formatted));
     }
-    let checked = compile(files, root.clone()).and_then(|(compiled, root_id)| {
-        let graph = compiler::lower_graph(&compiled, root_id).map_err(CompileFailure::from)?;
-        // d2 validate's successful path: emitWarnings, then graph-dependent
-        // grid gap warnings once the whole document has validated.
-        let grid = compiled
-            .grid_gap_warnings(root_id, &root)
-            .map_err(CompileFailure::from)?;
-        let warnings = super::super::visible_source_warnings(&compiled)
-            .chain(&grid)
-            .map(warning_diagnostic)
-            .collect::<Vec<_>>();
-        Ok((graph, warnings))
-    });
+    let checked =
+        compile_checked(files, root.clone(), Some(checks)).and_then(|(compiled, root_id)| {
+            let graph = compiler::lower_graph(&compiled, root_id).map_err(CompileFailure::from)?;
+            // d2 validate's successful path: emitWarnings, then graph-dependent
+            // grid gap warnings once the whole document has validated.
+            let grid = compiled
+                .grid_gap_warnings(root_id, &root)
+                .map_err(CompileFailure::from)?;
+            let warnings = super::super::visible_source_warnings(&compiled)
+                .chain(&grid)
+                .map(warning_diagnostic)
+                .collect::<Vec<_>>();
+            Ok((graph, warnings))
+        });
     let (graph, warnings) = match checked {
         Ok(checked) => checked,
         Err(error) => return error.response("check", info),

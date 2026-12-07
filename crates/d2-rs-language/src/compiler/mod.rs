@@ -28,6 +28,8 @@ mod import_links;
 pub mod import_urls;
 pub mod imports;
 mod late_validation;
+mod warn_globs;
+pub use warn_globs::SourceCheckOptions;
 #[cfg(test)]
 mod master_internal;
 mod near_validation;
@@ -37,6 +39,7 @@ mod scheduler;
 mod sequence_diagrams;
 mod source_graph;
 mod source_warnings;
+mod warn_overrides;
 pub use source_warnings::SourceWarning;
 mod spread_deletions;
 mod spread_edge_rules;
@@ -61,7 +64,7 @@ pub use compile::{
     CompileContext, CompileError, CompileLimits, CompileOptions, UntranslatedFeature, compile_ir,
     compile_ir_with_animation_sampling, compile_ir_with_context, compile_ir_with_import_resolver,
     compile_ir_with_imports, compile_ir_with_limits, compile_ir_with_options,
-    compile_ir_with_source_animation,
+    compile_ir_with_source_animation, compile_ir_with_source_checks,
 };
 pub use config::{
     DiagramConfig, extract_config, extract_config_checked, go_duration_ns,
@@ -191,6 +194,14 @@ pub struct Compiler {
     warning_constraint_fields: Vec<NodeId>,
     saw_link_field: bool,
     warning_walk_needed: bool,
+    // Go globWarnings (d2ir/warn_globs.go) and the d2compiler replacements
+    // map (warn_overrides.go). Present only under source checks.
+    glob_warnings: Option<Box<warn_globs::GlobWarningObserver>>,
+    warning_replacements: Vec<(d2_rs_core::ast::Range, i64)>,
+    // Filter keys whose deprecated operand was already reported, and their
+    // findings. Go reports nothing when IR compilation fails.
+    deprecated_filters: HashSet<usize>,
+    deprecated_filter_warnings: Vec<SourceWarning>,
     // Go hasEdgePropertyGlob and spreadRuleCopies (d2ir/spread_edge_rules.go).
     has_edge_property_glob: bool,
     spread_rule_copies: HashMap<(NodeId, GlobId), GlobId>,

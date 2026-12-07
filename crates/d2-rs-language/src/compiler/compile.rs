@@ -166,6 +166,52 @@ pub fn compile_ir_with_animation_sampling(
     animation: Option<super::SourceAnimation>,
     sampling: super::TweenSampling,
 ) -> Result<(Compiler, NodeId), CompileError> {
+    compile_ir_checked(
+        source,
+        options,
+        limits,
+        context,
+        path_resolver,
+        animation,
+        sampling,
+        None,
+    )
+}
+
+/// Compile as `d2 validate` does (Go CompileOptions.CheckSourceWarnings):
+/// glob findings and the requested opt-in rules join `Compiler::warnings`.
+pub fn compile_ir_with_source_checks(
+    source: Shared<ast::Map>,
+    options: CompileOptions,
+    limits: CompileLimits,
+    context: Option<CompileContext>,
+    path_resolver: Option<super::imports::ImportPathResolver>,
+    checks: super::SourceCheckOptions,
+) -> Result<(Compiler, NodeId), CompileError> {
+    compile_ir_checked(
+        source,
+        options,
+        limits,
+        context,
+        path_resolver,
+        None,
+        super::TweenSampling::Legacy,
+        Some(checks),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_ir_checked(
+    source: Shared<ast::Map>,
+    options: CompileOptions,
+    limits: CompileLimits,
+    context: Option<CompileContext>,
+    path_resolver: Option<super::imports::ImportPathResolver>,
+    animation: Option<super::SourceAnimation>,
+    sampling: super::TweenSampling,
+    checks: Option<super::SourceCheckOptions>,
+) -> Result<(Compiler, NodeId), CompileError> {
+    let entry = checks.map(|_| source.clone());
     let mut c = Compiler {
         context,
         import_opener: options.import_opener,
@@ -176,6 +222,12 @@ pub fn compile_ir_with_animation_sampling(
         },
         ..Default::default()
     };
+    if let Some(checks) = checks {
+        c.glob_warnings = Some(Box::new(super::warn_globs::GlobWarningObserver::new(
+            source.read().range.path.clone(),
+            checks.unmatched_glob,
+        )));
+    }
     let root = c.arena.new_root();
     if c.stopped() {
         c.publish_context_error();
@@ -284,6 +336,18 @@ pub fn compile_ir_with_animation_sampling(
     if let Some(pending) = c.untranslated.first() {
         return Err(pending.clone().into());
     }
+    if c.errors.is_empty() {
+        let mut pending = std::mem::take(&mut c.deprecated_filter_warnings);
+        c.warnings.append(&mut pending);
+    }
+    if let (Some(checks), Some(entry)) = (checks, entry)
+        && c.errors.is_empty()
+    {
+        c.finish_glob_warnings(root);
+        if checks.overwritten_style {
+            c.warn_overwritten_styles(&entry, root);
+        }
+    }
     c.collect_source_warnings(root);
     Ok((c, root))
 }
@@ -337,13 +401,18 @@ impl Compiler {
                 break;
             }
             match node {
-                ast::Child::Key(key) => self.compile_key(Shared::new(RefContext {
-                    key: Some(key),
-                    scope: Some(source.clone()),
-                    scope_map: Some(dst),
-                    scope_ast: Some(scope.clone()),
-                    ..Default::default()
-                })),
+                ast::Child::Key(key) => {
+                    if self.glob_warnings.is_some() {
+                        self.register_glob_warning(&key, dst);
+                    }
+                    self.compile_key(Shared::new(RefContext {
+                        key: Some(key),
+                        scope: Some(source.clone()),
+                        scope_map: Some(dst),
+                        scope_ast: Some(scope.clone()),
+                        ..Default::default()
+                    }))
+                }
                 ast::Child::Import(import) => self.compile_spread_import(dst, import),
                 ast::Child::Substitution(sub) => {
                     self.substitution_placeholder(dst, sub, source.clone(), scope.clone())
@@ -667,6 +736,9 @@ impl Compiler {
             return;
         }
         let key = context.read().key.clone().unwrap();
+        if self.glob_warnings.is_some() {
+            self.record_glob_match(&key);
+        }
         let (primary, value) = {
             let key = key.read();
             (key.primary.clone(), key.value.clone())

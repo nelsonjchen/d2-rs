@@ -8660,6 +8660,7 @@ fn is_builtin_layout(name: &str) -> bool {
 fn collect_validation_errors(
     path: &str,
     input: &[u8],
+    checks: compiler::SourceCheckOptions,
 ) -> Result<(Vec<d2_rs_core::ast::Error>, Vec<ValidationDiagnostic>), String> {
     let parsed = parse(path, input, None);
     if let Some(error) = parsed.error {
@@ -8671,12 +8672,16 @@ fn collect_validation_errors(
         }
     }
     let ast = Shared::new(parsed.map);
-    let (compiler, root) = compile_ir_with_native_imports(
+    let (compiler, root) = compiler::compile_ir_with_source_checks(
         ast.clone(),
         compiler::CompileOptions {
             import_opener: Some(filesystem_import_opener()),
             ..Default::default()
         },
+        compiler::CompileLimits::default(),
+        None,
+        Some(Box::new(compiler::imports::native_import_path)),
+        checks,
     )
     .map_err(|error| error.to_string())?;
     // d2compiler.Validate sets CheckSourceWarnings and collects the warnings
@@ -8728,7 +8733,7 @@ fn collect_validation_errors(
                             | "deprecated-config-key"
                     ) && !errors.iter().any(|error| {
                         error.range.path == warning.range.path
-                            && error.range.start.byte < warning.range.end.byte
+                            && error.range.start.byte < compiler.warning_overlap_end(warning)
                             && warning.range.start.byte < error.range.end.byte
                     })
                 })
@@ -8857,8 +8862,7 @@ fn validation_success_message(path: &str) -> String {
 }
 
 // d2cli validate case, then validate.go. Layout and warning-rule checks run
-// before the one-file requirement. Warnings stay empty until the compiler
-// grows CheckSourceWarnings.
+// before the one-file requirement.
 fn run_validate(args: &[String]) -> Result<Vec<u8>, CommandError> {
     // d2cli.Run checks the resolved layout before validateCmd reads the file.
     // An explicit flag wins; otherwise a nonempty D2_LAYOUT is the value.
@@ -8871,13 +8875,10 @@ fn run_validate(args: &[String]) -> Result<Vec<u8>, CommandError> {
             return Err(layout_not_found(&layout).into());
         }
     }
+    let mut checks = compiler::SourceCheckOptions::default();
     for rule in flag_values(args, "warn") {
-        if !matches!(rule, "unmatched-glob" | "overwritten-style") {
-            return Err(command_line::usage(format!(
-                "unknown opt-in warning {} (choose unmatched-glob or overwritten-style)",
-                d2_rs_core::quote_go_bytes(rule.as_bytes())
-            ))
-            .into());
+        if let Err(message) = checks.enable(rule) {
+            return Err(command_line::usage(message).into());
         }
     }
     let paths = command_line::positional_arguments(args);
@@ -8894,7 +8895,7 @@ fn run_validate(args: &[String]) -> Result<Vec<u8>, CommandError> {
         go_abs_path(path)
     };
     let input = go_read_path(&input_path)?;
-    let (errors, warnings) = match collect_validation_errors(&input_path, &input) {
+    let (errors, warnings) = match collect_validation_errors(&input_path, &input, checks) {
         Ok(found) => found,
         Err(error) => {
             if json_output
@@ -9025,7 +9026,7 @@ fn run_motion_review(command: &str, args: &[String]) -> Result<Vec<u8>, CommandE
     }
     let input_path = resolve_review_input(&input);
     let bytes = go_read_path(&input_path)?;
-    match collect_validation_errors(&input_path, &bytes).map(|(errors, _)| errors) {
+    match collect_validation_errors(&input_path, &bytes, Default::default()).map(|(errors, _)| errors) {
         Ok(errors) if errors.is_empty() => Err(format!(
             "{command} playback review is not available until the animation timeline renderer is ported"
         )

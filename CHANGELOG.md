@@ -12,6 +12,10 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- `d2 validate --warn` and MCP `check` now report Go's opt-in warnings
+  (`unmatched-glob`, `overwritten-style`) and the default
+  `contradictory-glob-filters` rule. Deprecated names in glob filter values
+  (`&shape: sql_table`) now warn as in Go.
 - Grid diagrams place cells from a zero cursor and apply Go's shifts in Go's
   order, so cell and route coordinates match Go exactly on dagre and ELK.
 - Raster exports draw legend image icons instead of the unavailable-image

@@ -19,7 +19,7 @@ impl<T> Clone for Shared<T> {
 impl<T> Shared<T> {
     /// Allocation identity for internal pointer-keyed memoization, never a
     /// serialized AST identity or a substitute for semantic equality.
-    pub(crate) fn identity(&self) -> usize {
+    pub fn identity(&self) -> usize {
         Rc::as_ptr(&self.0) as usize
     }
     pub fn ptr_eq(&self, other: &Self) -> bool {

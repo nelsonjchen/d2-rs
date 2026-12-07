@@ -148,6 +148,12 @@ impl Compiler {
                 None => return false,
             }
         }
+        if parts.len() == 1 {
+            self.warn_deprecated_filter(&key, &first, &filter);
+        } else {
+            let last = glob_filter_key(&parts[parts.len() - 1].read());
+            self.warn_deprecated_filter(&key, &last, &filter);
+        }
         // Go globFilter: owner is the map's parent, or an edge endpoint.
         let mut owner = self.arena.parent(map).unwrap();
         let mut scope = Some(map);

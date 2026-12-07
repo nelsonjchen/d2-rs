@@ -158,6 +158,9 @@ impl Compiler {
                             self.unsuspend_endpoints(edge)
                         }
                     }
+                    if self.glob_warnings.is_some() {
+                        self.record_glob_match(&key);
+                    }
                     let reference = Shared::new(EdgeReference {
                         context: Some(context.clone()),
                         due_to_glob: !self.glob_ref_context_stack.is_empty(),
