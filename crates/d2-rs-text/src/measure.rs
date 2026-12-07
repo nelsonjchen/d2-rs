@@ -12,8 +12,6 @@
 use d2_rs_core::stable_sort::StableSort;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 #[path = "markdown_ignorable_ranges.rs"]
 mod markdown_ignorable_ranges;
 
@@ -1156,8 +1154,7 @@ impl TrueTypeFont {
             } else {
                 self.measure_mode(line, size, false).width
             };
-            for grapheme in line.graphemes(true) {
-                let cells = grapheme.width();
+            for (grapheme, cells) in uniseg_clusters(line) {
                 if cells == 1 {
                     continue;
                 }
@@ -1432,12 +1429,12 @@ impl TrueTypeFont {
         };
         let mut filtered_text = String::new();
         let mut filtered = false;
-        for cluster in text.graphemes(true) {
+        for (cluster, cells) in uniseg_clusters(text) {
             if cluster.chars().all(ignorable) {
                 filtered = true;
                 continue;
             }
-            if cluster.width() != 1 {
+            if cells != 1 {
                 filtered_text.push_str(cluster);
                 continue;
             }
@@ -1453,8 +1450,7 @@ impl TrueTypeFont {
         for line in filtered_text.split('\n') {
             let floor = self.measure_markdown_raw(line, size).width;
             let mut line_width = floor;
-            for cluster in line.graphemes(true) {
-                let cells = cluster.width();
+            for (cluster, cells) in uniseg_clusters(line) {
                 if cells == 1 {
                     continue;
                 }
@@ -1646,6 +1642,35 @@ pub fn bundled_face(
         (SourceCodePro, Italic) => bundled_source_code_pro_italic(),
         (HandDrawn, Regular | Italic) => bundled_fuzzy_bubbles_regular(),
         (HandDrawn, Bold | Semibold) => bundled_fuzzy_bubbles_bold(),
+    }
+}
+
+/// Extended grapheme clusters and cell widths as Go's rivo/uniseg v0.4.7
+/// `FirstGraphemeClusterInString` reports them (textmeasure/graphemes.go).
+/// uniseg segments by Unicode 15.0 (no GB9c conjunct linking) and sums
+/// the cells of a cluster's non-Extend runes, so Indic clusters such as
+/// "ह्या" differ from the unicode-segmentation and unicode-width results.
+fn uniseg_clusters(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut start = 0;
+    crate::uniseg::grapheme_boundaries(text)
+        .into_iter()
+        .map(move |end| {
+            let cluster = &text[start..end];
+            start = end;
+            (cluster, crate::uniseg::string_width(cluster))
+        })
+}
+
+#[cfg(test)]
+mod uniseg_cluster_contract {
+    #[test]
+    fn unicode_fallback_uses_uniseg_clusters_and_widths() {
+        let clusters = |text| super::uniseg_clusters(text).collect::<Vec<_>>();
+        // No GB9c: the virama ends the first cluster; the spacing vowel
+        // sign adds a cell to the second.
+        assert_eq!(clusters("ह्या"), [("ह्", 1), ("या", 2)]);
+        assert_eq!(clusters("a界"), [("a", 1), ("界", 2)]);
+        assert!(clusters("").is_empty());
     }
 }
 

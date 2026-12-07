@@ -10,6 +10,17 @@ Each release names the upstream Go D2 commit it matches, from
 
 ## [Unreleased]
 
+### Fixed
+
+- LaTeX labels with an unbraced command as a superscript or subscript
+  argument, as in D2's doubled-backslash style (`e^\\pi`, `\\int_0^\\infty`,
+  `x^\\alpha`), now render Go's "Missing open brace for superscript/subscript"
+  error box instead of a formula, as mathjax-go does.
+- Labels in Indic and other complex scripts (Hindi, Bengali, Telugu,
+  Malayalam, Gujarati) are measured with Go's grapheme clusters (uniseg,
+  Unicode 15.0), so their shapes are sized as in Go. The unicode-segmentation
+  and unicode-width dependencies are gone.
+
 ### Changed
 
 - PNG export uses less memory on wide diagrams. The renderer reuses one band

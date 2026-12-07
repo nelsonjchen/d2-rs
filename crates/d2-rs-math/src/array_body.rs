@@ -392,4 +392,34 @@ mod tests {
             render_exact(r"\begin{matrix}a\\[-2em]b\end{matrix}"),
         );
     }
+
+    #[test]
+    fn script_arguments_reject_cell_and_function_items() {
+        for (expression, message) in [
+            (r"x^\\y", "Missing open brace for superscript"),
+            (r"x_\\ y", "Missing open brace for subscript"),
+            (r"x^\cr y", "Missing open brace for superscript"),
+            (r"x^\newline y", "Missing open brace for superscript"),
+            (r"x^\\[2pt] y", "Missing open brace for superscript"),
+            (r"\int_0^\\infty x", "Missing open brace for superscript"),
+            (r"a\\x^\\y", "Missing open brace for superscript"),
+            (
+                r"\begin{matrix}x^\\y\end{matrix}",
+                "Missing open brace for superscript",
+            ),
+            (
+                r"\begin{matrix}x_\cr y\end{matrix}",
+                "Missing open brace for subscript",
+            ),
+            (
+                r"x^\\[bad] y",
+                "Bracket argument to \\\\ must be a dimension",
+            ),
+            (r"x^\sin y", "Missing open brace for superscript"),
+            (r"x_\log 2", "Missing open brace for subscript"),
+        ] {
+            let svg = render_exact(expression).unwrap();
+            assert!(svg.contains(message), "{expression}");
+        }
+    }
 }

@@ -2177,8 +2177,26 @@ impl Parser {
                             if marker == '_' { "sub" } else { "super" }
                         )
                     }));
-                } else {
+                } else if braced {
                     self.atom_or_group()?
+                } else {
+                    // script_argument.go: a pending FnItem, or a CellItem from
+                    // \\, \cr or \newline (after its bracket validation),
+                    // cannot fill SubsupItem.
+                    let pending_before = self.pending_cell.is_some();
+                    let stop_before = self.array_cell.as_ref().is_some_and(|c| c.stop.is_some());
+                    let script = self.atom_or_group()?;
+                    if physics::named_function(&script)
+                        || !pending_before && self.pending_cell.is_some()
+                        || !stop_before
+                            && self.array_cell.as_ref().is_some_and(|c| c.stop.is_some())
+                    {
+                        return Some(Atom::ErrorDisplay(format!(
+                            "Missing open brace for {}script",
+                            if marker == '_' { "sub" } else { "super" }
+                        )));
+                    }
+                    script
                 };
                 if self.command_position.take().is_some() {
                     return Some(Atom::ErrorDisplay(format!(
