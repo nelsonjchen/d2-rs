@@ -98,25 +98,59 @@ pub fn palette(pixels: &[u8]) -> Vec<[u8; 4]> {
     // buildBucket's slots, including collision probes and ascending slot
     // traversal, determine the first mode on ties. Store occupied slots only.
     let table_size = pixels.len() / 2;
-    let mut slots = KeyMap::<usize, Color>::default();
-    for pixel in pixels.chunks_exact(4) {
-        let rgba: [u8; 4] = pixel.try_into().unwrap();
+    // Occupied slots map to entries of `slots`. A slot never empties or
+    // changes color once filled, so a color's probe sequence always ends at
+    // the slot it was first stored in: the direct-mapped memo of each color's
+    // entry (and the previous pixel's) only skips repeated probing. Memo hits
+    // are confirmed by color, so stale or unset memo entries are harmless.
+    let mut occupied = KeyMap::<usize, u32>::default();
+    let mut slots = Vec::<(usize, Color)>::new();
+    const MEMO_BITS: u32 = 8;
+    let mut memo = [u32::MAX; 1 << MEMO_BITS];
+    let mut previous = usize::MAX;
+    for &rgba in pixels.as_chunks::<4>().0 {
+        if let Some((_, color)) = slots.get_mut(previous)
+            && color.rgba == rgba
+        {
+            color.count += 1;
+            continue;
+        }
+        let key = u32::from_le_bytes(rgba);
+        let memo_slot = (key.wrapping_mul(0x9e37_79b1) >> (32 - MEMO_BITS)) as usize;
+        let remembered = memo[memo_slot] as usize;
+        if let Some((_, color)) = slots.get_mut(remembered)
+            && color.rgba == rgba
+        {
+            color.count += 1;
+            previous = remembered;
+            continue;
+        }
         let mut probe =
             usize::from(rgba[0]) << 16 | usize::from(rgba[1]) << 8 | usize::from(rgba[2]);
         let mut step = 1;
-        loop {
-            let entry = slots.entry(probe % table_size).or_default();
-            if entry.count == 0 || entry.rgba == rgba {
-                entry.rgba = rgba;
-                entry.count += 1;
-                break;
+        let entry = loop {
+            let slot = probe % table_size;
+            match occupied.entry(slot) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(slots.len() as u32);
+                    slots.push((slot, Color { rgba, count: 1 }));
+                    break slots.len() - 1;
+                }
+                std::collections::hash_map::Entry::Occupied(filled) => {
+                    let entry = *filled.get() as usize;
+                    if slots[entry].1.rgba == rgba {
+                        slots[entry].1.count += 1;
+                        break entry;
+                    }
+                }
             }
             probe += 1 + step;
             step += 1;
-        }
+        };
+        memo[memo_slot] = entry as u32;
+        previous = entry;
     }
     // Ascending slot order, as buildBucket traverses its table.
-    let mut slots = slots.into_iter().collect::<Vec<_>>();
     slots.sort_unstable_by_key(|&(slot, _)| slot);
     let mut colors = slots
         .into_iter()
@@ -354,6 +388,9 @@ pub(crate) struct QuantizedFrame {
 
 pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {
     let palette = palette(pixels);
+    // Diagnostic dump of the first quantized frame; compiled out of
+    // ordinary builds.
+    #[cfg(feature = "diagnostic-traces")]
     if let Ok(dir) = std::env::var("K16_DUMP_QUANT") {
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -382,7 +419,9 @@ pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {
     };
     let tree = (dimensions == 3 && channels.len() > 16)
         .then(|| PaletteTree::new(&channels, pixels.len() / 4 >= 1024));
-    let mut indices = Vec::with_capacity(pixels.len() / 4);
+    // One index per pixel of every whole row.
+    let rows = pixels.len() / (usize::from(source_width) * 4);
+    let mut indices = vec![0_u8; rows * usize::from(source_width)];
     let mut current = vec![[0_i32; 4]; usize::from(source_width) + 2];
     let mut next = current.clone();
     // A direct-mapped memo of nearest palette entries. The search is a pure
@@ -392,10 +431,50 @@ pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {
     const MEMO_BITS: u32 = 12;
     const EMPTY: u16 = u16::MAX;
     let mut nearest_memo = vec![(0_u64, EMPTY); 1 << MEMO_BITS];
-    for row in pixels.chunks_exact(usize::from(source_width) * 4) {
-        for (x, pixel) in row.chunks_exact(4).enumerate() {
+    // A pixel whose carried error rounds away (|error| < 16 on every axis)
+    // targets its own color exactly. If that color's nearest entry matched
+    // it with zero error on every searched axis, the pixel takes that index
+    // and diffuses nothing. A direct-mapped memo of such exact colors lets
+    // flat and few-color regions skip the search and the diffusion.
+    const EXACT_BITS: u32 = 9;
+    let mut exact_memo = vec![(0_u32, EMPTY); 1 << EXACT_BITS];
+    let exact_slot =
+        |color: u32| (color.wrapping_mul(0x9e37_79b1) >> (32 - EXACT_BITS)) as usize;
+    // The most recent exact color, checked before the memo.
+    let mut last_exact = (0_u32, EMPTY);
+    let width = usize::from(source_width);
+    for (row, row_indices) in pixels
+        .chunks_exact(width * 4)
+        .zip(indices.chunks_exact_mut(width))
+    {
+        for (x, (pixel, slot_index)) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(row_indices.iter_mut())
+            .enumerate()
+        {
+            let color = u32::from_le_bytes(*pixel);
+            // |carried| < 16 on every axis, i.e. carried + 15 in 0..=30. The
+            // OR test is conservative: it never passes a carry out of range.
+            let carried = current[x + 1];
+            if ((carried[0] + 15) | (carried[1] + 15) | (carried[2] + 15) | (carried[3] + 15))
+                as u32
+                <= 30
+            {
+                if last_exact.1 != EMPTY && last_exact.0 == color {
+                    *slot_index = last_exact.1 as u8;
+                    continue;
+                }
+                let remembered = exact_memo[exact_slot(color)];
+                if remembered.1 != EMPTY && remembered.0 == color {
+                    last_exact = remembered;
+                    *slot_index = remembered.1 as u8;
+                    continue;
+                }
+            }
             let target = std::array::from_fn::<_, 4, _>(|axis| {
-                (i32::from(pixel[axis]) * 0x101 + current[x + 1][axis] / 16).clamp(0, 0xffff)
+                (i32::from(pixel[axis]) * 0x101 + carried[axis] / 16).clamp(0, 0xffff)
             });
             let key = (target[0] as u64) << 48
                 | (target[1] as u64) << 32
@@ -412,13 +491,19 @@ pub(crate) fn quantize(pixels: &[u8], source_width: u16) -> QuantizedFrame {
                 nearest_memo[slot] = (key, u16::from(index));
                 index
             };
-            indices.push(index);
+            *slot_index = index;
+            let mut diffused = false;
             for axis in 0..dimensions {
                 let error = target[axis] - channels[usize::from(index)][axis];
+                diffused |= error != 0;
                 next[x][axis] += error * 3;
                 next[x + 1][axis] += error * 5;
                 next[x + 2][axis] += error;
                 current[x + 2][axis] += error * 7;
+            }
+            if !diffused && (0..4).all(|axis| target[axis] == i32::from(pixel[axis]) * 0x101) {
+                last_exact = (color, u16::from(index));
+                exact_memo[exact_slot(color)] = last_exact;
             }
         }
         std::mem::swap(&mut current, &mut next);

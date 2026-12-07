@@ -18,6 +18,10 @@ Each release names the upstream Go D2 commit it matches, from
   instead of two. On the PNG corpus, rows using more memory than Go drop from
   65 (up to 1.50x, `slow_grid` and `grid_oom`) to 8 (at most 1.04x), and median
   wall time improves. Output is unchanged.
+- Animated GIF export of small diagrams is up to 2x faster: GIF color
+  quantization skips the palette search and error diffusion for pixels whose
+  color maps exactly to a palette entry, and counts palette slots without a
+  hash lookup per pixel. Output is unchanged.
 - `d2_rs_raster::render_bands` now passes `&mut NrgbaImage`; a consumer may
   swap another buffer into `band.pix` to take the pixels.
 
