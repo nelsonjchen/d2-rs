@@ -1506,3 +1506,76 @@ fn translation_track_wraps_the_shape_and_leaves_a_static_build_alone() {
         ["a"]
     );
 }
+
+fn find_node<'a>(node: &'a d2_rs_scene::Node, id: &str) -> Option<&'a d2_rs_scene::Node> {
+    if node.id == id {
+        return Some(node);
+    }
+    node.children()
+        .iter()
+        .find_map(|child| find_node(child, id))
+}
+
+#[test]
+fn sequence_frame_title_tab_pads_its_caption() {
+    // d2target/sequence_captions.go LabelFillBox, d2scenebuild/build.go
+    // buildShapeWithCaption: a v2 message frame's top-left title tab extends
+    // label.PADDING-1 around its text; any other label fill is the text box.
+    let tab = |role: &str| {
+        let mut frame = rectangle("f", 0, "loop");
+        frame["labelPosition"] = "INSIDE_TOP_LEFT".into();
+        frame["labelFill"] = "B4".into();
+        if !role.is_empty() {
+            frame["sequenceRole"] = role.into();
+        }
+        let d = diagram(serde_json::json!({"root": {}, "shapes": [frame]}));
+        let document = build(&d, &probe_options()).expect("build");
+        let shape = find_node(document.root.as_ref().unwrap(), "f").expect("frame");
+        let fill = shape
+            .children()
+            .iter()
+            .position(|n| n.id == "f:label-fill")
+            .expect("label fill");
+        assert_eq!(shape.children()[fill + 1].id, "f:label:0", "{role}");
+        let Some(Primitive::Rect(rect)) = &shape.children()[fill].primitive else {
+            panic!("label fill is not a rect");
+        };
+        (
+            rect.r#box.x,
+            rect.r#box.y,
+            rect.r#box.width,
+            rect.r#box.height,
+        )
+    };
+    let (x, y, width, height) = tab("");
+    assert_eq!((width, height), (40.0, 21.0));
+    assert_eq!(tab("group"), (x - 4.0, y - 4.0, 48.0, 29.0));
+}
+
+#[test]
+fn numbered_sequence_message_paints_its_ordinal() {
+    // d2scenebuild/labels.go buildConnectionLabels: a plain caption is
+    // d2target.NumberedCaption; a numbered message without a label still has
+    // a caption (Connection.HasLabel).
+    let message = |label: &str| {
+        serde_json::json!({
+            "id": "m", "stroke": "B1", "strokeWidth": 2, "opacity": 1, "zIndex": 5,
+            "srcArrow": "none", "dstArrow": "triangle",
+            "route": [{"x": 0, "y": 50}, {"x": 100, "y": 50}],
+            "label": label, "fontSize": 18, "fontFamily": "DEFAULT", "color": "N2",
+            "labelWidth": 30, "labelHeight": 23, "labelPosition": "OUTSIDE_TOP_CENTER",
+            "labelPercentage": 0, "sequenceRole": "message", "sequenceNumber": 3
+        })
+    };
+    for (label, caption) in [("hi", "3. hi"), ("", "3")] {
+        let d = diagram(serde_json::json!({
+            "root": {}, "shapes": [rectangle("bounds", 0, "")], "connections": [message(label)]
+        }));
+        let document = build(&d, &probe_options()).expect("build");
+        let run = find_node(document.root.as_ref().unwrap(), "m:label:0").expect("caption");
+        let Some(Primitive::TextRun(run)) = &run.primitive else {
+            panic!("caption is not a text run");
+        };
+        assert_eq!(run.text, caption);
+    }
+}

@@ -259,6 +259,12 @@ pub(crate) struct Builder<'a> {
     icon_schedules: Option<&'a d2_rs_render::playback_icons::Schedules<'a>>,
 }
 
+/// d2target.SequenceActivationZIndex: the layer of activation bars. Frame
+/// captions are painted immediately above it and below the messages.
+const SEQUENCE_ACTIVATION_Z_INDEX: i64 = 4;
+/// lib/color.NestedFrameFill: N5 on a light theme and N7 on a dark theme.
+const NESTED_FRAME_FILL: &str = "N5N7";
+
 /// Build preflights diagram features and returns a fully resolved,
 /// network-free scene. It never emits a partial scene on error.
 pub fn build(diagram: &Diagram, options: &Options) -> Result<Document> {
@@ -696,13 +702,13 @@ impl<'a> Builder<'a> {
         if c.animated {
             connection::validate_animated_connection(&object, c)?;
         }
-        if (!c.tooltip.is_empty() || !c.link.is_empty()) && c.text.label.is_empty() {
+        if (!c.tooltip.is_empty() || !c.link.is_empty()) && !c.has_label() {
             return Err(unsupported(
                 &object,
                 "link/tooltip metadata without a label (the box-only link representation cannot encode route hit geometry)",
             ));
         }
-        if !c.text.label.is_empty() {
+        if c.has_label() {
             let position = Position::from_string(&c.label_position);
             if !position.is_edge_position() {
                 return Err(invalid_field(
@@ -734,9 +740,7 @@ impl<'a> Builder<'a> {
             }
         }
         if c.has_static_icon() {
-            if c.text.label.is_empty()
-                && !Position::from_string(&c.icon_position).is_edge_position()
-            {
+            if !c.has_label() && !Position::from_string(&c.icon_position).is_edge_position() {
                 return Err(invalid_field(
                     &object,
                     "iconPosition",
@@ -1079,11 +1083,32 @@ impl<'a> Builder<'a> {
         let mut rendered_objects = Vec::with_capacity(objects.len());
         let mut positioned_tooltips: Vec<Option<Node>> = Vec::with_capacity(objects.len());
         let mut masked_shaft_group: Option<usize> = None;
+        // build.go: frame titles and branch guards of a diagram with
+        // activations are painted just above the activation bars.
+        let caption_overlays = self.playback.map_or_else(Vec::new, |pose| {
+            pose.sequence_caption_overlays(self.options.sketch)
+        });
+        let mut captions: Vec<Node> = Vec::new();
         for object in &objects {
+            if object.z > SEQUENCE_ACTIVATION_Z_INDEX && !captions.is_empty() {
+                rendered_objects.append(&mut captions);
+            }
             if let Some(s) = object.shape {
                 let borders = self.shared_strokes.borders.get(&s.id).cloned();
                 let first_link = self.links.len();
-                let built = self.build_shape_with_borders(s, borders.as_ref())?;
+                let mut caption = None;
+                let overlay = caption_overlays.get(object.order).copied().unwrap_or(false);
+                let built = self.build_shape_with_caption(
+                    s,
+                    borders.as_ref(),
+                    overlay.then_some(&mut caption),
+                )?;
+                if let Some(caption) = caption {
+                    captions.push(clip_motion_node(
+                        place_translation(caption, s, self.translations),
+                        s.motion_clip,
+                    ));
+                }
                 if let Some(offset) = s.motion_offset {
                     for link in &mut self.links[first_link..] {
                         link.r#box.x += offset.x;
@@ -1140,6 +1165,7 @@ impl<'a> Builder<'a> {
         }
 
         root_children.extend(rendered_objects);
+        root_children.extend(captions);
         let (tooltip_numbers, link_numbers) = appendix::appendix_icon_numbers(self.diagram);
         let mut metadata_nodes = Vec::new();
         for (index, object) in objects.iter().enumerate() {
@@ -1222,6 +1248,34 @@ impl<'a> Builder<'a> {
         s: &Shape,
         borders: Option<&std::collections::BTreeMap<usize, d2_rs_render::png_strokes::PlanBorder>>,
     ) -> Result<Node> {
+        self.build_shape_with_caption(s, borders, None)
+    }
+
+    /// buildShapeWithCaption: with `caption`, the label is returned as a
+    /// separate foreground node instead of being appended to the shape.
+    fn build_shape_with_caption(
+        &mut self,
+        s: &Shape,
+        borders: Option<&std::collections::BTreeMap<usize, d2_rs_render::png_strokes::PlanBorder>>,
+        caption: Option<&mut Option<Node>>,
+    ) -> Result<Node> {
+        // Shape.ResolveSequenceFrameFill (d2target/sequence_captions.go).
+        let frame;
+        let s = if s.sequence_role == "group"
+            && !s.blend
+            && s.fill == "N5"
+            && !s.text.label_fill.is_empty()
+        {
+            let mut shape = s.clone();
+            shape.fill = NESTED_FRAME_FILL.to_owned();
+            if shape.text.label_fill == "N5" {
+                shape.text.label_fill = NESTED_FRAME_FILL.to_owned();
+            }
+            frame = shape;
+            &frame
+        } else {
+            s
+        };
         let resolved = crate::color::shape_with_gradient_angles(s);
         let s = resolved.as_ref();
         let (fill_value, stroke_value) = if s.type_ == SHAPE_SQL_TABLE || s.type_ == SHAPE_CLASS {
@@ -1336,7 +1390,7 @@ impl<'a> Builder<'a> {
             append_children(&mut group, vec![icon]);
         }
         if !s.text.label.is_empty() {
-            let text_nodes = if !s.text.language.is_empty()
+            let mut text_nodes = if !s.text.language.is_empty()
                 && s.text.language != "latex"
                 && s.text.language != "markdown"
             {
@@ -1344,7 +1398,48 @@ impl<'a> Builder<'a> {
             } else {
                 self.build_shape_text(s)?
             };
-            append_children(&mut group, text_nodes);
+            if !s.text.label_fill.is_empty()
+                && (s.text.language.is_empty() || s.sequence_role == "group")
+            {
+                let label_fill = self.paint(
+                    &s.text.label_fill,
+                    &format!("shape {} label fill", q(&s.id)),
+                )?;
+                // Shape.LabelFillBox: a frame's top-left title tab extends
+                // toward its outline and around its text.
+                let pad = if s.sequence_role == "group" && s.label_position == "INSIDE_TOP_LEFT" {
+                    golib::label::PADDING - 1.0
+                } else {
+                    0.0
+                };
+                let (_, top_left) = labels::shape_label_placement(s);
+                text_nodes.insert(
+                    0,
+                    node(
+                        format!("{}:label-fill", s.id),
+                        Some(Primitive::Rect(Rect {
+                            r#box: SceneBox {
+                                x: top_left.x - pad,
+                                y: top_left.y - pad,
+                                width: s.text.label_width as f64 + 2.0 * pad,
+                                height: s.text.label_height as f64 + 2.0 * pad,
+                            },
+                            fill: label_fill,
+                            ..Default::default()
+                        })),
+                    ),
+                );
+            }
+            match caption {
+                None => append_children(&mut group, text_nodes),
+                Some(caption) => {
+                    let mut foreground = group.clone();
+                    foreground.id.push_str(":caption");
+                    foreground.children = None;
+                    append_children(&mut foreground, text_nodes);
+                    *caption = Some(shape_effects::finish_shape(foreground, s));
+                }
+            }
         }
         Ok(shape_effects::finish_shape(group, s))
     }
@@ -1382,25 +1477,6 @@ impl<'a> Builder<'a> {
             );
         }
         let mut nodes = Vec::with_capacity(lines.len() + 1);
-        if !s.text.label_fill.is_empty() {
-            let label_fill = self.paint(
-                &s.text.label_fill,
-                &format!("shape {} label fill", q(&s.id)),
-            )?;
-            nodes.push(node(
-                format!("{}:label-fill", s.id),
-                Some(Primitive::Rect(Rect {
-                    r#box: SceneBox {
-                        x: top_left.x,
-                        y: top_left.y,
-                        width: s.text.label_width as f64,
-                        height: s.text.label_height as f64,
-                    },
-                    fill: label_fill,
-                    ..Default::default()
-                })),
-            ));
-        }
         let line_advance = s.text.label_height as f64 / lines.len() as f64;
         for (i, line) in lines.iter().enumerate() {
             let mut baseline = top_left.y + s.text.font_size as f64;

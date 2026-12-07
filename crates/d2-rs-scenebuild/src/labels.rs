@@ -16,6 +16,10 @@ use crate::target_ext::*;
 use crate::util::*;
 use crate::{Builder, target_geometry};
 
+/// d2target.SequenceNumberGap: separates the ordinal from a rich message
+/// label, in pixels.
+const SEQUENCE_NUMBER_GAP: i64 = 4;
+
 impl Builder<'_> {
     /// buildConnectionMask: one diagram-wide luminance mask.
     pub(crate) fn build_connection_mask(&self, view_box: SceneBox) -> Result<Option<Mask>> {
@@ -52,12 +56,26 @@ impl Builder<'_> {
             ));
         }
         for c in self.diagram.connections() {
-            if c.opacity == 0.0 || c.text.label.is_empty() && !c.has_static_icon() {
+            // Connection.LabelMasksStroke (d2target/sequence_lifeline.go).
+            let mask_caption = c.has_label() && {
+                let visible = |raw: &str| {
+                    if d2_rs_target::theme::is_theme_color(raw) {
+                        d2_rs_render::connection::paint_visible(&self.theme.resolve(raw))
+                    } else {
+                        d2_rs_render::connection::paint_visible(raw)
+                    }
+                };
+                c.sequence_role != "message"
+                    || !c.text.language.is_empty()
+                    || visible(&connection_font_color(c))
+                    || visible(&c.fill)
+            };
+            if c.opacity == 0.0 || !mask_caption && !c.has_static_icon() {
                 continue;
             }
             let hole_box;
             let mut position = c.icon_position.as_str();
-            if !c.text.label.is_empty() {
+            if mask_caption {
                 let Some(top_left) = self.connection_label_top_left(c) else {
                     return Err(invalid_field(
                         &format!("connection {}", q(&c.id)),
@@ -136,6 +154,20 @@ impl Builder<'_> {
     /// buildConnectionLabels.
     pub(crate) fn build_connection_labels(&mut self, c: &Connection) -> Result<Vec<Node>> {
         let mut nodes = Vec::new();
+        let mut c = c;
+        let numbered;
+        if c.sequence_number > 0 && c.text.language.is_empty() {
+            // d2target.NumberedCaption: plain captions carry their ordinal.
+            let mut connection = c.clone();
+            connection.text.label = if c.text.label.is_empty() {
+                c.sequence_number.to_string()
+            } else {
+                format!("{}. {}", c.sequence_number, c.text.label)
+            };
+            numbered = connection;
+            c = &numbered;
+        }
+        let rich;
         if !c.text.label.is_empty() {
             let Some(top_left) = self.connection_label_top_left(c) else {
                 return Err(invalid_field(
@@ -145,7 +177,32 @@ impl Builder<'_> {
                     "does not resolve on the route",
                 ));
             };
-            let top_left = geo::Point::new(top_left.x.round(), top_left.y.round());
+            let mut top_left = geo::Point::new(top_left.x.round(), top_left.y.round());
+            if c.sequence_number > 0 && !c.text.language.is_empty() {
+                // Connection.RichNumber: a rich label keeps its authored
+                // content and reserves room for a separate ordinal.
+                let mut plain = c.text.clone();
+                plain.language.clear();
+                let font = self.font(&plain).map_err(|e| Error(e.to_string()))?;
+                let fill = self.paint(&connection_font_color(c), "sequence number")?;
+                nodes.extend(centered_text_runs(
+                    &format!("{}:number", c.id),
+                    &format!("{}.", c.sequence_number),
+                    top_left,
+                    c.sequence_number_width - SEQUENCE_NUMBER_GAP,
+                    c.text.label_height,
+                    c.text.font_size,
+                    &font,
+                    fill,
+                    false,
+                    None,
+                ));
+                top_left.x += c.sequence_number_width as f64;
+                let mut connection = c.clone();
+                connection.text.label_width -= c.sequence_number_width;
+                rich = connection;
+                c = &rich;
+            }
             if c.text.language == "latex" {
                 let latex = self.build_latex_label_node(
                     &format!("connection {}", q(&c.id)),

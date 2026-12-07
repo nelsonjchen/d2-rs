@@ -279,6 +279,9 @@ pub struct Shape {
     pub id: String,
     #[serde(rename = "type")]
     pub type_: String,
+    /// Shape.SequenceRole: the part a shape plays in a v2 sequence diagram.
+    #[serde(rename = "sequenceRole", skip_serializing_if = "String::is_empty")]
+    pub sequence_role: String,
     #[serde(skip_serializing_if = "slice_empty")]
     pub classes: Option<Vec<String>>,
     /// Fractional translation relative to the integer sampled position.
@@ -441,6 +444,14 @@ impl Shape {
 #[serde(default)]
 pub struct Connection {
     pub id: String,
+    /// Connection.SequenceNumber: the one-based ordinal of a numbered message.
+    #[serde(rename = "sequenceNumber", skip_serializing_if = "is_zero_i64")]
+    pub sequence_number: i64,
+    #[serde(rename = "sequenceNumberWidth", skip_serializing_if = "is_zero_i64")]
+    pub sequence_number_width: i64,
+    /// Connection.SequenceRole: message, lifeline or divider.
+    #[serde(rename = "sequenceRole", skip_serializing_if = "String::is_empty")]
+    pub sequence_role: String,
     #[serde(rename = "motionClip", skip_serializing_if = "Option::is_none")]
     pub motion_clip: Option<MotionBox>,
     #[serde(rename = "motionLabel", skip_serializing_if = "Option::is_none")]
@@ -513,6 +524,11 @@ pub struct ConnectionIconAnimation {
 }
 
 impl Connection {
+    /// Connection.HasLabel: a numbered message has a caption without a label.
+    pub fn has_label(&self) -> bool {
+        !self.text.label.is_empty() || self.sequence_number > 0
+    }
+
     pub fn has_static_icon(&self) -> bool {
         self.icon_animation.is_none() && (self.icon.is_some() || !self.icon_shape.is_empty())
     }

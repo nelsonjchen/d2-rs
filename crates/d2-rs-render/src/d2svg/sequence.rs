@@ -27,6 +27,22 @@ impl TargetDiagram {
             paint_visible,
         )
     }
+
+    /// d2scenebuild build.go: per shape, `hasActivations &&
+    /// shape.OverlaySequenceCaption(diagram.Shapes, sketch)`.
+    pub fn sequence_caption_overlays(&self, sketch: bool) -> Vec<bool> {
+        let shapes = self.shapes_slice();
+        if !shapes
+            .iter()
+            .any(|shape| shape.sequence_role == "span" && shape.opacity.0 > 0.0)
+        {
+            return Vec::new();
+        }
+        shapes
+            .iter()
+            .map(|shape| overlay_caption(shape, shapes, sketch))
+            .collect()
+    }
 }
 
 pub(super) fn caption_padding(shape: &TargetShape) -> f64 {

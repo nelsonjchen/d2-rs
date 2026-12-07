@@ -268,7 +268,7 @@ fn connection_icon_on_route(c: &Connection, route: &[Point]) -> Option<Point> {
         return None;
     }
     let size = c.icon_size() as f64;
-    if !c.text.label.is_empty() {
+    if c.has_label() {
         if let Some(tl) = connection_label_on_route(c, route, |_| 0.0) {
             return Some(Point::new(
                 tl.x - CONNECTION_ICON_LABEL_GAP as f64 - size,
@@ -611,7 +611,7 @@ pub(crate) fn bounding_box(diagram: &Diagram) -> (TargetPoint, TargetPoint) {
             x2 = x2.max(point.x.ceil() as i64 + half);
             y2 = y2.max(point.y.ceil() as i64 + half);
         }
-        if !c.text.label.is_empty() {
+        if c.has_label() {
             // Go dereferences the nil point for a non-edge position (a panic);
             // preflight rejects those positions first.
             let tl = connection_label_on_route(c, &route, &mut stroke_width).unwrap_or_default();

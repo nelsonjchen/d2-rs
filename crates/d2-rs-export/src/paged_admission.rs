@@ -292,17 +292,7 @@ impl GifTarget {
             d2_rs_render::target_diagram_json(graph, result, labels, styles, options, sketch)
                 .map_err(ExportError::Render)?;
         let diagram = decode_raster_target(&json)?;
-        let playback = if Self::graph_has_annotations(graph) {
-            let mut board = d2_rs_render::target::TargetDiagram::decode_json(&json)
-                .map_err(|error| ExportError::Render(error.to_string()))?
-                .expect("a source board was exported");
-            board
-                .align_annotation_canvas()
-                .map_err(ExportError::Render)?;
-            Some(Box::new(board))
-        } else {
-            None
-        };
+        let playback = scene_semantics(graph, &diagram, &json)?;
         Ok(Self { diagram, playback })
     }
 
@@ -737,12 +727,25 @@ fn build_document(
     resources: &Resources,
     transparent_root: bool,
 ) -> Result<d2_rs_raster::SceneDocument, ExportError> {
-    let mut diagram = target_diagram(graph, result, labels, styles, options, sketch)?;
+    let json = d2_rs_render::target_diagram_json(graph, result, labels, styles, options, sketch)
+        .map_err(ExportError::Render)?;
+    let mut diagram = decode_raster_target(&json)?;
+    let semantics = scene_semantics(graph, &diagram, &json)?;
     if transparent_root {
         diagram.root.fill = "transparent".into();
     }
     build_target_document(
-        diagram, options, sketch, count, frame, resources, None, true, None, None, None,
+        diagram,
+        options,
+        sketch,
+        count,
+        frame,
+        resources,
+        None,
+        true,
+        None,
+        semantics.as_deref(),
+        None,
     )
 }
 
@@ -757,6 +760,33 @@ fn target_diagram(
     let json = d2_rs_render::target_diagram_json(graph, result, labels, styles, options, sketch)
         .map_err(ExportError::Render)?;
     decode_raster_target(&json)
+}
+
+/// The exported board with the semantics d2scenebuild reads from
+/// d2target.Diagram beyond paint: annotation marks and captions, and the
+/// sequence roles behind lifeline label gaps and overlaid frame captions.
+fn scene_semantics(
+    graph: &Graph,
+    diagram: &d2_rs_target::Diagram,
+    json: &[u8],
+) -> Result<Option<Box<d2_rs_render::target::TargetDiagram>>, ExportError> {
+    let annotated = GifTarget::graph_has_annotations(graph);
+    let sequence = diagram
+        .shapes()
+        .iter()
+        .any(|shape| !shape.sequence_role.is_empty());
+    if !annotated && !sequence {
+        return Ok(None);
+    }
+    let mut board = d2_rs_render::target::TargetDiagram::decode_json(json)
+        .map_err(|error| ExportError::Render(error.to_string()))?
+        .expect("a source board was exported");
+    if annotated {
+        board
+            .align_annotation_canvas()
+            .map_err(ExportError::Render)?;
+    }
+    Ok(Some(board.into()))
 }
 
 fn decode_raster_target(json: &[u8]) -> Result<d2_rs_target::Diagram, ExportError> {

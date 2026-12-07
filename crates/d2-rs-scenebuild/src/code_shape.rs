@@ -172,13 +172,31 @@ impl Builder<'_> {
                 "scene: {object} code snippet style has no background"
             ));
         };
-        let b = SceneBox {
-            x: s.pos.x as f64,
-            y: s.pos.y as f64,
-            width: s.width as f64,
-            height: s.height as f64,
+        // Shape.CodeBlockBounds: a positioned sequence note keeps its page
+        // outline and paints the code block in its label box.
+        let note = s.sequence_role == "note";
+        let b = if note
+            && crate::golib::label::Position::from_string(&s.label_position)
+                != crate::golib::label::Position::Unset
+        {
+            let (_, top_left) = crate::labels::shape_label_placement(s);
+            SceneBox {
+                x: top_left.x,
+                y: top_left.y,
+                width: s.text.label_width as f64,
+                height: s.text.label_height as f64,
+            }
+        } else {
+            SceneBox {
+                x: s.pos.x as f64,
+                y: s.pos.y as f64,
+                width: s.width as f64,
+                height: s.height as f64,
+            }
         };
-        let code_stroke = stroke.map(|stroke| Stroke {
+        // Code-shape backgrounds intentionally omit stroke dashes; a note's
+        // code block has no stroke of its own.
+        let code_stroke = stroke.filter(|_| !note).map(|stroke| Stroke {
             dashes: None,
             dash_offset: 0.0,
             ..stroke.clone()

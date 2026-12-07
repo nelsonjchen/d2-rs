@@ -12,6 +12,9 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- PNG, GIF and PDF exports of v2 sequence diagrams (`shape: sequence-diagram`)
+  now draw frames, frame titles, message numbering, lifeline label gaps and
+  code notes as Go does; only SVG matched before.
 - Sequence diagrams with a root-level `near` object order its edges and shapes
   as Go does: Go extracts constant-near objects before the sequence layout, so
   they never take sequence roles or z-indexes.
