@@ -44,6 +44,9 @@ pub(super) fn render(server: &Server, args: &Value) -> Value {
         Ok(compiled) => compiled,
         Err(error) => return error.response("render", status(false)),
     };
+    // compileForRender calls d2lib.Compile without CheckSourceWarnings, so the
+    // compiler logs its source warnings to stderr as the CLI compile does.
+    cli::emit_source_warnings(&compiled, false, true, false);
     draw(server, args, &source, &compiled, root, target, theme_id).unwrap_or_else(failure)
 }
 
@@ -361,11 +364,9 @@ fn draw(
                     },
                 );
             }
-            let (svg, errors) = cli::imgbundler_cli::bundle(&source_args, true, &svg);
-            if !errors.is_empty() {
-                return Err(cli::report_asset_failures(&errors));
-            }
-            Ok((svg.len() <= PREVIEW_BYTES).then_some(svg))
+            // mcpViewerPreview: a fresh bundle resolver feeds the same
+            // base64 raster-preview embedding as the PNG path.
+            cli::imgbundler_cli::resolved_preview_with_limit(&source_args, &svg, PREVIEW_BYTES)
         });
         match bundled {
             Ok(Some(svg)) => preview = Some(String::from_utf8_lossy(&svg).into_owned()),

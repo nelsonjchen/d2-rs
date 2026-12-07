@@ -331,9 +331,10 @@ pub(super) fn compile(
 }
 
 pub(super) fn check(files: &ImageLocalFiles, args: &Value) -> Value {
-    // mcp_check.go enables CheckSourceWarnings and EnableWarning. This compiler
-    // has no warning catalog, so a schema-valid warn or layout is accepted and
-    // warnings stay empty. Do not reimplement the rules here.
+    // mcp_check.go compiles with CheckSourceWarnings, the setting d2 validate
+    // uses, and reports each warning its handler receives. The opt-in rules
+    // (EnableWarning) have no catalog in this compiler, so a schema-valid warn
+    // or layout adds nothing. Do not reimplement the rules here.
     let source = match resolve(files, args) {
         Ok(source) => source,
         Err(error) => return failure(error),
@@ -348,24 +349,83 @@ pub(super) fn check(files: &ImageLocalFiles, args: &Value) -> Value {
         info["changed"] = json!(formatted != source.bytes);
         info["formatted"] = json!(String::from_utf8_lossy(&formatted));
     }
-    let graph = compile(files, root).and_then(|(compiled, root)| {
-        compiler::lower_graph(&compiled, root).map_err(CompileFailure::from)
+    let checked = compile(files, root.clone()).and_then(|(compiled, root_id)| {
+        let graph = compiler::lower_graph(&compiled, root_id).map_err(CompileFailure::from)?;
+        // d2 validate's successful path: emitWarnings, then graph-dependent
+        // grid gap warnings once the whole document has validated.
+        let grid = compiled
+            .grid_gap_warnings(root_id, &root)
+            .map_err(CompileFailure::from)?;
+        let warnings = super::super::visible_source_warnings(&compiled)
+            .chain(&grid)
+            .map(warning_diagnostic)
+            .collect::<Vec<_>>();
+        Ok((graph, warnings))
     });
-    let graph = match graph {
-        Ok(graph) => graph,
+    let (graph, warnings) = match checked {
+        Ok(checked) => checked,
         Err(error) => return error.response("check", info),
     };
     let (shapes, connections) = (graph.nodes().len(), graph.edges().len());
+    let lines = warnings
+        .iter()
+        .map(|diagnostic| {
+            let file = Path::new(diagnostic["file"].as_str().unwrap_or_default())
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            format!(
+                "{file}:{}:{}: [{}] {}",
+                diagnostic["line"],
+                diagnostic["column"],
+                diagnostic["code"].as_str().unwrap_or_default(),
+                diagnostic["message"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>();
     info["ok"] = json!(true);
+    info["diagnostics"] = json!(warnings);
+    info["warnings"] = json!(lines);
     info["shapes"] = json!(shapes);
     info["connections"] = json!(connections);
-    let mut content = vec![text(format!(
+    let mut summary = format!(
         "No errors. {}, {}.",
         plural(shapes, "shape"),
         plural(connections, "connection")
-    ))];
+    );
+    if !lines.is_empty() {
+        let _ = write!(
+            summary,
+            " {}:\n{}",
+            plural(lines.len(), "warning"),
+            lines.join("\n")
+        );
+    }
+    let mut content = vec![text(summary)];
     if info["changed"] == true {
         content.push(text(info["formatted"].as_str().unwrap()));
     }
     json!({"content":content,"structuredContent":info})
+}
+
+/// mcp_input.go mcpSourceDiagnostic(w, "warning"), in mcpDiagnostic field order.
+fn warning_diagnostic(warning: &compiler::SourceWarning) -> Value {
+    let range = &warning.range;
+    let mut diagnostic = json!({"code": warning.code});
+    if !range.path.is_empty() {
+        diagnostic["file"] = json!(range.path);
+    }
+    diagnostic["line"] = json!(range.start.line + 1);
+    diagnostic["column"] = json!(range.start.column + 1);
+    diagnostic["end_line"] = json!(range.end.line + 1);
+    diagnostic["end_column"] = json!(range.end.column + 1);
+    diagnostic["message"] = json!(
+        warning
+            .message
+            .strip_prefix(&format!("{range}: "))
+            .unwrap_or(&warning.message)
+    );
+    diagnostic["severity"] = json!("warning");
+    diagnostic
 }

@@ -12,6 +12,14 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- PNG renders of multi-board documents and `--target` boards rewrite board
+  links as SVG does, so the PNG link appendix shows `../index.png` instead of
+  `root`.
+- Invalid `--font-*` files report Go's messages, in Go's check order
+  (incomplete table directory, invalid table, checksum error).
+- MCP server: `check` reports source warnings with Go's summary, `render` logs
+  them to stderr, and inline previews embed icons as base64 data URIs with
+  Go's warning on failure.
 - LaTeX labels with an unbraced command as a superscript or subscript
   argument, as in D2's doubled-backslash style (`e^\\pi`, `\\int_0^\\infty`,
   `x^\\alpha`), now render Go's "Missing open brace for superscript/subscript"

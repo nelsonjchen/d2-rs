@@ -76,6 +76,38 @@ fn recursive_outputs_and_board_links_keep_the_requested_suffix() {
 }
 
 #[test]
+fn png_appendix_shows_relinked_root_board_links() {
+    // d2cli/main.go compile relinks board links for SVG and PNG alike, so a
+    // PNG appendix row for a root link (no pretty label) reads the relative
+    // output path, "../index.png" or "../index.PNG", never "root". Pinned Go
+    // v0.10.1 produces the same bytes for every file compared here.
+    let root = std::env::temp_dir().join(format!("d2-png-relink-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("input.d2"),
+        "a: {link: layers.x}\nlayers: {x: {b: {link: _}}}\n",
+    )
+    .unwrap();
+    for output in ["lower.png", "upper.PNG", "leaf.png", "leaf.PNG"] {
+        let flags: &[&str] = if output.starts_with("leaf") {
+            &["--target=layers.x"]
+        } else {
+            &[]
+        };
+        let result = run(&root, flags, output);
+        assert!(result.status.success(), "{:?}", result);
+    }
+    let read = |path: &str| fs::read(root.join(path)).unwrap();
+    // The child row is the relinked path text, which carries the suffix.
+    assert_ne!(read("lower/x.png"), read("upper/x.PNG"));
+    // A selected leaf resolves links against the full document, so it
+    // matches the recursive export's child board byte for byte.
+    assert_eq!(read("leaf.png"), read("lower/x.png"));
+    assert_eq!(read("leaf.PNG"), read("upper/x.PNG"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn txt_named_wildcards_use_recursive_paths_and_preserve_write_errors() {
     // main.go renderWithPNGEncoderToPaths visits named TXT targets too;
     // its TXT writeWithStatus branch does not create missing directories.

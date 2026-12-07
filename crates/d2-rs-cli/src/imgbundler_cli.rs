@@ -454,6 +454,47 @@ pub(super) fn raster_preview_with_limit<'a>(
     Ok(Some(result))
 }
 
+/// mcp_render.go mcpViewerPreview without a PNG resolver: a fresh
+/// svgBundleResolver resolves each non-data reference in document order and
+/// bundleRasterPreviewWithLimit embeds it as a base64 data URI. The first
+/// resolution failure is the preview's error.
+pub(super) fn resolved_preview_with_limit(
+    source_args: &[String],
+    svg: &[u8],
+    max_output: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let base = raster_asset::resolver_base(source_args);
+    let policy = local_files();
+    let mut resolved = BTreeMap::<String, raster_asset::Resolved>::new();
+    let mut offset = 0;
+    while let Some(image_match) = imgbundler::next_image_reference(svg, offset) {
+        offset = image_match.end;
+        let raw = String::from_utf8_lossy(&svg[image_match.href_start..image_match.href_end]);
+        if raw
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        {
+            continue;
+        }
+        let source = imgbundler::decode_href(&raw);
+        if resolved.contains_key(&source) {
+            continue;
+        }
+        match raster_asset::resolve_reference(&source, &base, &policy)? {
+            raster_asset::Outcome::Data(asset) => {
+                resolved.insert(source, asset);
+            }
+            raster_asset::Outcome::Unavailable(error) => return Err(error),
+        }
+    }
+    raster_preview_with_limit(svg, max_output, |source| {
+        resolved
+            .get(source)
+            .map(|asset| (asset.mime, asset.bytes.as_slice()))
+            .ok_or_else(|| format!("preview image {source:?} was not resolved"))
+    })
+}
+
 /// HTML-unescaped href, then the scene snapshot. The snapshot is keyed by
 /// `icon.String()`; a local reference that does not hit is tried again after
 /// `PathUnescape`. HTTP and data URIs are not unescaped.

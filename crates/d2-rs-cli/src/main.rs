@@ -6519,7 +6519,10 @@ fn run_multiboard_document(
         } else {
             format!("--target={target}.*")
         });
-        if output_format == ExportFormat::Svg {
+        // d2cli/main.go compile relinks board links for every format that
+        // reaches its default (SVG, PNG, TXT) branch. A PNG appendix shows a
+        // root link (no pretty label) as its relative output path.
+        if matches!(output_format, ExportFormat::Svg | ExportFormat::Png) {
             render_args.push(format!("--document-link-suffix={output_suffix}"));
         }
         render_args
@@ -7931,7 +7934,9 @@ fn run_document_with_stdout(
             }
             return video::export(&input, &boards, output_format, &video_options, &output);
         }
-        if output_format == ExportFormat::Svg && animate_interval.is_none() {
+        if (output_format == ExportFormat::Svg && animate_interval.is_none())
+            || output_format == ExportFormat::Png
+        {
             let destination = output_path
                 .map(PathBuf::from)
                 .or_else(|| default_output_path(&input_path))

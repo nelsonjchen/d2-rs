@@ -35,10 +35,16 @@ fn initialize() -> [Value; 2] {
     ]
 }
 
-fn transcript(
+fn transcript(command: Command, messages: impl IntoIterator<Item = Value>) -> BTreeMap<i64, Value> {
+    let (replies, stderr) = transcript_with_stderr(command, messages);
+    assert!(stderr.is_empty(), "{stderr}");
+    replies
+}
+
+fn transcript_with_stderr(
     mut command: Command,
     messages: impl IntoIterator<Item = Value>,
-) -> BTreeMap<i64, Value> {
+) -> (BTreeMap<i64, Value>, String) {
     let mut child = command
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -53,7 +59,6 @@ fn transcript(
     drop(input);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
     let mut replies = BTreeMap::new();
     for line in output.stdout.as_slice().lines() {
         let reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -61,7 +66,7 @@ fn transcript(
         let id = reply["id"].as_i64().unwrap();
         assert!(replies.insert(id, reply).is_none());
     }
-    replies
+    (replies, String::from_utf8(output.stderr).unwrap())
 }
 
 #[test]
@@ -428,7 +433,7 @@ fn mcp_text_bounds_dense_canvas_and_inserted_label_rows() {
         "box: \"\"; box.width: 12000; box.height: 13500\n\
          seq: {{shape: sequence_diagram; a -> b: \"initializing...{multiline_label}reply\"}}"
     );
-    let replies = transcript(
+    let (replies, stderr) = transcript_with_stderr(
         d2(),
         initialize().into_iter().chain([
             call(
@@ -456,6 +461,11 @@ fn mcp_text_bounds_dense_canvas_and_inserted_label_rows() {
             .as_str()
             .unwrap()
             .contains("┌")
+    );
+    // d2lib.Compile logs the legacy shape before the text canvas fails.
+    assert_eq!(
+        stderr,
+        "warn: inline.d2:2:14: shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".\n"
     );
 }
 
@@ -629,5 +639,71 @@ fn mcp_check_advertises_v0_10_1_warnings_and_the_guide_uses_source_spellings() {
     assert_eq!(
         replies[&8]["result"]["content"][0]["text"],
         "validating \"arguments\": validating root: validating /properties/warn: validating /properties/warn/items: type: 1 has type \"integer\", want \"string\""
+    );
+}
+
+#[test]
+fn mcp_check_reports_and_render_logs_source_warnings() {
+    // v0.10.1 mcp_check.go compiles with CheckSourceWarnings and returns each
+    // handled warning. compileForRender uses d2lib.Compile, which logs the
+    // same warning to stderr without its code. Expected text is pinned Go's.
+    let mut child = d2()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let source = "a: {shape: stored_data}\nb: {shape: sequence_diagram}\n";
+    for message in initialize().into_iter().chain([
+        call(2, "check", json!({"source": source})),
+        call(
+            3,
+            "render",
+            json!({"source": "a: {shape: stored_data}", "format": "txt"}),
+        ),
+    ]) {
+        writeln!(input, "{message}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let replies = output
+        .stdout
+        .as_slice()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .map(|reply| (reply["id"].as_i64().unwrap(), reply))
+        .collect::<BTreeMap<_, _>>();
+    let shape = "shape \"stored_data\" is deprecated and will be removed in D2 1.0. Use \"stored-data\" instead.";
+    let sequence = "shape \"sequence_diagram\" uses the legacy sequence rules and will be removed in D2 1.0. To migrate, use \"sequence-diagram\" and mark message groups with \"shape: edge-group\".";
+    let lines = [
+        format!("inline.d2:1:12: [deprecated-shape-name] {shape}"),
+        format!("inline.d2:2:12: [deprecated-sequence-diagram] {sequence}"),
+    ];
+    let checked = &replies[&2]["result"];
+    assert_eq!(
+        checked["content"],
+        json!([{"type": "text", "text": format!(
+            "No errors. 2 shapes, 0 connections. 2 warnings:\n{}\n{}",
+            lines[0], lines[1]
+        )}])
+    );
+    assert_eq!(checked["structuredContent"]["ok"], true);
+    assert_eq!(checked["structuredContent"]["warnings"], json!(lines));
+    assert_eq!(
+        checked["structuredContent"]["diagnostics"],
+        json!([
+            {"code": "deprecated-shape-name", "file": "inline.d2", "line": 1, "column": 12,
+             "end_line": 1, "end_column": 23, "message": shape, "severity": "warning"},
+            {"code": "deprecated-sequence-diagram", "file": "inline.d2", "line": 2, "column": 12,
+             "end_line": 2, "end_column": 28, "message": sequence, "severity": "warning"},
+        ])
+    );
+    assert_ne!(replies[&3]["result"]["isError"], true);
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("warn: inline.d2:1:12: {shape}\n")
     );
 }

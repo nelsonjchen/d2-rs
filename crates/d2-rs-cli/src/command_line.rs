@@ -555,52 +555,49 @@ pub fn resolve_theme(name: &str, explicit: Option<&str>) -> Result<Option<i64>, 
     })
 }
 
-// lib/font.Sfnt2Woff validates aligned table checksums in tag order before
-// encoding. Version has no font output, but must still perform that validation.
+// lib/font/font.go Sfnt2Woff (v0.10.1) admission: hasSFNTDirectory, then each
+// table's padded extent and head length in directory order, then aligned
+// checksums in tag order. Version has no font output, but must still perform
+// that validation. Mirrors d2-rs-wasm validate_font_woff.
 fn validate_font_data(bytes: &[u8]) -> Result<(), String> {
-    fn part(bytes: &[u8], start: usize, len: usize) -> Result<&[u8], String> {
-        bytes
-            .get(start..start.saturating_add(len))
-            .ok_or_else(|| "font table is outside the supplied bytes".to_owned())
+    const HEADER: usize = 12;
+    const TABLE: usize = 16;
+    const BAD_DIRECTORY: &str = "incomplete SFNT table directory";
+    if bytes.len() < HEADER {
+        return Err(BAD_DIRECTORY.into());
     }
-    fn u32_at(bytes: &[u8], start: usize) -> Result<u32, String> {
-        Ok(u32::from_be_bytes(
-            part(bytes, start, 4)?.try_into().unwrap(),
-        ))
-    }
-    let count = u16::from_be_bytes(part(bytes, 4, 2)?.try_into().unwrap());
-    let mut entries = Vec::new();
-    for index in 0..usize::from(count) {
-        let entry = part(bytes, 12 + index * 16, 16)?;
-        entries.push((
-            part(entry, 0, 4)?,
-            u32_at(entry, 4)?,
-            u32_at(entry, 8)? as usize,
-            u32_at(entry, 12)?,
-        ));
+    let table_count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let directory = bytes
+        .get(HEADER..HEADER + table_count * TABLE)
+        .ok_or(BAD_DIRECTORY)?;
+    let mut entries = Vec::with_capacity(table_count);
+    for entry in directory.chunks_exact(TABLE) {
+        let tag = &entry[..4];
+        let checksum = u32::from_be_bytes(entry[4..8].try_into().unwrap());
+        let offset = u64::from(u32::from_be_bytes(entry[8..12].try_into().unwrap()));
+        let length = u64::from(u32::from_be_bytes(entry[12..16].try_into().unwrap()));
+        let end = offset + ((length + 3) & !3);
+        if end > bytes.len() as u64 || (tag == b"head" && length < 12) {
+            return Err(format!(
+                "invalid SFNT table {}",
+                d2_rs_core::quote_go_bytes(tag)
+            ));
+        }
+        entries.push((tag, checksum, &bytes[offset as usize..end as usize]));
     }
     entries.stable_sort_by_key(|entry| entry.0);
-    for &(tag, expected, offset, len) in &entries {
-        if tag != b"head" {
-            let aligned = len.wrapping_add(3) & !3;
-            let actual = part(bytes, offset, aligned as usize)?
-                .chunks_exact(4)
-                .fold(0u32, |sum, word| {
-                    sum.wrapping_add(u32::from_be_bytes(word.try_into().unwrap()))
-                });
-            if actual != expected {
-                return Err(format!(
-                    "checksum error in table: {}",
-                    String::from_utf8_lossy(tag)
-                ));
-            }
-        }
-    }
-    part(bytes, 0, 12)?;
-    for &(tag, _, offset, len) in &entries {
-        let data = part(bytes, offset, len as usize)?;
+    for (tag, expected, data) in entries {
         if tag == b"head" {
-            part(data, 0, 12)?;
+            continue;
+        }
+        let actual = data.chunks_exact(4).fold(0u32, |sum, word| {
+            sum.wrapping_add(u32::from_be_bytes(word.try_into().unwrap()))
+        });
+        if actual != expected {
+            return Err(format!(
+                "checksum error in table: {}",
+                String::from_utf8_lossy(tag)
+            ));
         }
     }
     Ok(())
@@ -1189,5 +1186,48 @@ mod tests {
             super::expand_shorthands(&args(&["-Z", "--dark-theme", "-1"])),
             args(&["-Z", "--dark-theme", "-1"])
         );
+    }
+
+    #[test]
+    fn font_admission_matches_go_sfnt2woff_messages() {
+        // v0.10.1 lib/font/font.go Sfnt2Woff: hasSFNTDirectory, then each
+        // table's padded extent and head length, then tag-ordered checksums.
+        fn sfnt(declared: u16, tables: &[(&[u8; 4], u32, u32, u32)]) -> Vec<u8> {
+            let mut bytes = vec![0, 1, 0, 0];
+            bytes.extend(declared.to_be_bytes());
+            bytes.extend([0; 6]);
+            for (tag, checksum, offset, length) in tables {
+                bytes.extend(*tag);
+                for field in [checksum, offset, length] {
+                    bytes.extend(field.to_be_bytes());
+                }
+            }
+            bytes
+        }
+        let directory = Err("incomplete SFNT table directory".to_owned());
+        assert_eq!(validate_font_data(b"abc"), directory);
+        assert_eq!(validate_font_data(b"garbage-not-a-font"), directory);
+        assert_eq!(
+            validate_font_data(&sfnt(3, &[(b"cmap", 0, 0, 0)])),
+            directory
+        );
+        assert_eq!(
+            validate_font_data(&sfnt(1, &[(b"cmap", 0, 1000, 8)])),
+            Err("invalid SFNT table \"cmap\"".to_owned())
+        );
+        assert_eq!(
+            validate_font_data(&sfnt(1, &[(b"head", 0, 0, 8)])),
+            Err("invalid SFNT table \"head\"".to_owned())
+        );
+        assert_eq!(
+            validate_font_data(&sfnt(1, &[(b"\x01\"q\xff", 0, 1000, 8)])),
+            Err(r#"invalid SFNT table "\x01\"q\xff""#.to_owned())
+        );
+        // Checksums run after every extent check, in tag order.
+        assert_eq!(
+            validate_font_data(&sfnt(2, &[(b"zzzz", 5, 0, 4), (b"aaaa", 7, 0, 4)])),
+            Err("checksum error in table: aaaa".to_owned())
+        );
+        assert_eq!(validate_font_data(&sfnt(0, &[])), Ok(()));
     }
 }
