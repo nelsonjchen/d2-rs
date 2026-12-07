@@ -3865,7 +3865,7 @@ fn route_edge_subset(
         };
         let distance = |index: usize| {
             let edge = &graph.edge_records[index];
-            graph.sized_distance(edge.from, edge.to)
+            edge_euclidean_distance(graph, edge.from, edge.to)
         };
         if flavor == "ShortestToLongest" {
             order.stable_sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
@@ -4346,27 +4346,14 @@ fn route_additional_edge_subset(
         } else {
             requested.to_vec()
         };
+        let distance = |index: usize| {
+            let edge = &graph.edge_records[index];
+            edge_euclidean_distance(graph, edge.from, edge.to)
+        };
         if flavor == "ShortestToLongest" {
-            order.stable_sort_by(|left, right| {
-                graph
-                    .sized_distance(graph.edge_records[*left].from, graph.edge_records[*left].to)
-                    .total_cmp(&graph.sized_distance(
-                        graph.edge_records[*right].from,
-                        graph.edge_records[*right].to,
-                    ))
-            });
+            order.stable_sort_by(|left, right| distance(*left).total_cmp(&distance(*right)));
         } else if flavor == "LongestToShortest" {
-            order.stable_sort_by(|left, right| {
-                graph
-                    .sized_distance(
-                        graph.edge_records[*right].from,
-                        graph.edge_records[*right].to,
-                    )
-                    .total_cmp(&graph.sized_distance(
-                        graph.edge_records[*left].from,
-                        graph.edge_records[*left].to,
-                    ))
-            });
+            order.stable_sort_by(|left, right| distance(*right).total_cmp(&distance(*left)));
         }
         prioritize_cluster_edges(&mut order);
         let prepared = match prepare_route_flavor(
@@ -4794,6 +4781,66 @@ fn routing_nearby_nodes(
             within_bounds && !overlaps_member
         })
         .collect()
+}
+
+/// `Edge.EuclideanDistance`, the key `sortEdges` orders the shortest-first and
+/// longest-first flavors by (ovg_edge_router.go:217, 230). It is
+/// `Node.distance` (layoutgraph/node.go:1330): the border distance plus
+/// `distanceBetweenCenters`, which scales the center term by the constant
+/// `c := 1.0 / 20.0` (node.go:1232, 1247). `placementDistance` divides the
+/// same term by 20 instead (placementcost/geometry.go:85), and the two
+/// roundings can order near-tied edges differently, so the placement form is
+/// not interchangeable here. Go does not fuse the final sum on arm64: both
+/// operands are call results.
+fn edge_euclidean_distance(graph: &ArenaGraph, from: NodeId, to: NodeId) -> f64 {
+    node_box_distance(
+        graph.position(from).unwrap(),
+        graph.active_node_size(from),
+        graph.position(to).unwrap(),
+        graph.active_node_size(to),
+    )
+}
+
+/// `Node.distance(other, true)` over two placed node boxes.
+fn node_box_distance(a: Point, a_size: crate::Size, b: Point, b_size: crate::Size) -> f64 {
+    let center_x = ((a.x + a_size.width / 2.0) - (b.x + b_size.width / 2.0)).abs()
+        / (a_size.width + b_size.width);
+    let center_y = ((a.y + a_size.height / 2.0) - (b.y + b_size.height / 2.0)).abs()
+        / (a_size.height + b_size.height);
+    edge_border_distance(a, a_size, b, b_size) + 0.05 * center_x.min(center_y)
+}
+
+/// `distanceBetweenBoxes` (layoutgraph/node.go:1184) over the two node boxes.
+fn edge_border_distance(a: Point, a_size: crate::Size, b: Point, b_size: crate::Size) -> f64 {
+    let gap = |a_start: f64, a_end: f64, b_start: f64, b_end: f64| {
+        if a_end < b_start {
+            b_start - a_end
+        } else if b_end < a_start {
+            a_start - b_end
+        } else {
+            0.0
+        }
+    };
+    let dx = gap(a.x, a.x + a_size.width, b.x, b.x + b_size.width);
+    let dy = gap(a.y, a.y + a_size.height, b.y, b.y + b_size.height);
+    // geo.EuclideanDistance(0, 0, dx, dy), lib/geo/math.go:5, inlined here.
+    if dx == 0.0 {
+        dy.abs()
+    } else if dy == 0.0 {
+        dx.abs()
+    } else {
+        // Go's arm64 compiler fuses the sum of squares: it multiplies the x
+        // term (FMULD) and folds the y term into the add (FMADDD). amd64
+        // rounds both products.
+        #[cfg(target_arch = "aarch64")]
+        {
+            d2_rs_core::fused_mul_add(dy, dy, dx * dx).sqrt()
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            (dx * dx + dy * dy).sqrt()
+        }
+    }
 }
 
 /// Translate TALA's `EdgeRoutingStage` split-subgraph boundary and the three
@@ -7183,6 +7230,39 @@ mod tests {
                 assert!(matches!(result, Err(crate::LayoutError::Cancelled)));
             }
             assert_eq!(&*graph.edge_records[0].route.read(), before.as_slice());
+        }
+    }
+
+    #[test]
+    fn edge_sort_distance_orders_near_tied_edges_like_node_distance() {
+        // Two grid edges whose border gaps differ by one ULP in y
+        // (215.33333333333334 against 215.33333333333331). The pinned Go
+        // arm64 build reports 0x40893ac100ff3418 and 0x40893ac100ff3417 for
+        // them, so shortest-first routes the second edge first; without the
+        // fused sum of squares both round to the same value.
+        let size = |width: f64| crate::Size {
+            width,
+            height: 77.66666666666667,
+        };
+        let point = |x: f64, y: f64| Point { x, y };
+        let first = node_box_distance(
+            point(0.0, 390.6666666666667),
+            size(122.0),
+            point(900.0, 97.66666666666667),
+            size(112.0),
+        );
+        let second = node_box_distance(
+            point(900.0, 0.0),
+            size(112.0),
+            point(0.0, 293.0),
+            size(122.0),
+        );
+        assert_eq!(first.to_bits(), 0x40893ac100ff3418);
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(second.to_bits(), 0x40893ac100ff3417);
+            assert!(second < first);
+        } else {
+            assert_eq!(second.to_bits(), first.to_bits());
         }
     }
 

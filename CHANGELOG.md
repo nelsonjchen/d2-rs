@@ -12,6 +12,9 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- TALA orders edges for routing by Go's node distance (fused on arm64, with
+  Go's center term), so near-tied edges route in Go's order and grid boards
+  pick Go's lanes.
 - `d2 lint --motion` and the MCP `lint_motion` tool now report Go's motion
   findings (crowded starts, label reading time, replacements) with Go's error
   order. MCP replies escape and order JSON like Go, and `tools/list` lists
