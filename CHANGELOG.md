@@ -12,6 +12,10 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Fixed
 
+- A later class or the object itself changing an object's shape now drops
+  earlier sql-table shape options as in Go, and dotted `shape.<x>` keys on
+  connections and arrowheads report Go's `"shape" must be the last part of
+  the key`.
 - TALA orders edges for routing by Go's node distance (fused on arm64, with
   Go's center term), so near-tied edges route in Go's order and grid boards
   pick Go's lanes.

@@ -714,6 +714,7 @@ impl ArrowheadValidation<'_> {
         let unsupported_shape_options = self.object_shape(map, board_root);
         if !self.active_class_maps.contains(&map) {
             shape_options.extend(self.pending_shape_options.drain(inherited..));
+            self.retire_cleared_sql_options(map, board_root, &mut shape_options);
         }
         let shape = self.object_shape_value(map, board_root);
         Some(ScopeFrame {
@@ -1172,6 +1173,11 @@ impl ArrowheadValidation<'_> {
         if matches!(name, "label" | "icon" | "tooltip") {
             return false;
         }
+        // compileReserved (d2compiler/compile.go:1171-1183) routes a
+        // primary-less shape composite through invalidShapeOptions.
+        if self.on_connection && name == "shape" && self.reject_connection_shape_composite(field) {
+            return true;
+        }
         let spelling = holder.name.scalar_string();
         if holder.composite.is_some() {
             if !matches!(name, "class" | "constraint")
@@ -1296,6 +1302,14 @@ impl ArrowheadValidation<'_> {
                     &node,
                     "connections and arrowheads cannot declare object shape options",
                 ));
+            }
+        } else if self.compiler.arena.primary(field).is_none() {
+            // invalidShapeOptions (d2compiler/shape_options.go:12-21).
+            if let Some(node) = self.dotted_shape_key(field) {
+                self.errors
+                    .push(error(&node, "\"shape\" must be the last part of the key"));
+            } else {
+                self.reject_shape_composite(field);
             }
         } else {
             self.field_error(field, "reserved field shape does not accept composite");
@@ -1462,6 +1476,47 @@ impl ArrowheadValidation<'_> {
             self.pending_shape_options.push(ShapeOptions::Sequence(map));
         }
         None
+    }
+
+    /// compileMapFields (d2compiler/compile.go:747-760) drops the shape
+    /// options gathered so far when a later class or the object itself
+    /// changes the shape.
+    fn retire_cleared_sql_options(
+        &self,
+        map: NodeId,
+        board_root: NodeId,
+        options: &mut Vec<ShapeOptions>,
+    ) {
+        if !options
+            .iter()
+            .any(|option| matches!(option, ShapeOptions::Sql(..)))
+        {
+            return;
+        }
+        let classes = class_maps_at_root(self.compiler, map, board_root);
+        let mut shape = Vec::new();
+        let mut live = Vec::new();
+        let mut cleared = Vec::new();
+        for scope in classes.iter().copied().chain([map]) {
+            let Some(field) = self.compiler.graph_field(scope, &["shape"]) else {
+                continue;
+            };
+            if let Some(primary) = self.compiler.arena.primary(field)
+                && let Node::Scalar(scalar) = self.compiler.arena.node(primary)
+            {
+                let next = super::graph::canonical_internal_shape(&scalar.value.scalar_bytes());
+                if valid_shape(&next) {
+                    if !shape.is_empty() && next != shape {
+                        cleared.append(&mut live);
+                    }
+                    shape = next;
+                }
+            }
+            live.push(field);
+        }
+        options.retain(
+            |option| !matches!(option, ShapeOptions::Sql(_, field) if cleared.contains(field)),
+        );
     }
 
     fn shape_composite_kind(&self, field: NodeId) -> Option<&'static str> {
