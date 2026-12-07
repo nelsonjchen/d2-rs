@@ -1712,12 +1712,9 @@ impl RouteInteractionIndex {
         };
         // Collect shareability first; geometric checks are only needed for
         // routes that can overlap (ovg_edge_router.go, 64288a936).
-        for _ in overlapping_edges {
-            if let Some(budget) = budget {
-                budget.step().ok()?;
-            }
-        }
         if let Some(budget) = budget {
+            // One step per overlapping route.
+            budget.step_n(overlapping_edges.len() as u64).ok()?;
             if directed && !overlapping_edges.is_empty() {
                 budget.add(overlapping_edges.len() as u64).ok()?;
                 budget.check().ok()?;
@@ -1874,19 +1871,24 @@ impl RouteInteractionIndex {
         current_cost: f64,
         budget: Option<&LocalRouteSearchWork>,
     ) -> Option<f64> {
-        let mut cost = current_cost;
-        for label in &self.positioned_arrowhead_labels {
-            if let Some(budget) = budget {
-                budget.step().ok()?;
-            }
-            if super::route_geometry::recovered_segment_intersects_box(
+        // The box tests are pure: find the first hit, then charge the labels
+        // visited up to and including it.
+        let labels = &self.positioned_arrowhead_labels;
+        let hit = labels.iter().position(|label| {
+            super::route_geometry::recovered_segment_intersects_box(
                 candidate_segment[0],
                 candidate_segment[1],
                 label.rect,
-            ) {
-                cost += 10_000_000.0;
-                break;
-            }
+            )
+        });
+        if let Some(budget) = budget {
+            budget
+                .step_n(hit.map_or(labels.len(), |index| index + 1) as u64)
+                .ok()?;
+        }
+        let mut cost = current_cost;
+        if hit.is_some() {
+            cost += 10_000_000.0;
         }
         Some(cost)
     }

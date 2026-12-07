@@ -1288,11 +1288,38 @@ impl<'a> OwnerScoreSession<'a> {
         #[cfg(feature = "diagnostic-traces")]
         let verify = crate::internal::trace_env_enabled("D2RS_VERIFY_FLAT_STATE");
         let mut roots = DenseNodeSet::new(self.owner.nodes.len());
-        let mut selected = DenseNodeSet::new(self.owner.nodes.len());
-        let mut stack = Vec::new();
+        let mut canonical_roots = Vec::with_capacity(order.len());
         for &local in order {
             let canonical = self.canonical_node(local)?;
             roots.insert(canonical);
+            canonical_roots.push(canonical);
+        }
+        // Only an external projection whose owner source is a non-root can
+        // contribute below. Without one, the descendant walk selects nothing
+        // that is read, so skip it.
+        let mut candidates = workspace
+            .transaction_external_aggregate_children
+            .values()
+            .flatten()
+            .chain(
+                workspace
+                    .transaction_external_container_children
+                    .values()
+                    .flatten(),
+            )
+            .filter_map(|member| {
+                member
+                    .owner_geometry_source
+                    .filter(|canonical| !roots.contains(canonical))
+                    .map(|canonical| (canonical, member))
+            })
+            .peekable();
+        if candidates.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut selected = DenseNodeSet::new(self.owner.nodes.len());
+        let mut stack = Vec::new();
+        for &canonical in &canonical_roots {
             if !has_groups
                 && !self
                     .owner
@@ -1361,21 +1388,8 @@ impl<'a> OwnerScoreSession<'a> {
                 }
             }
         }
-        for member in workspace
-            .transaction_external_aggregate_children
-            .values()
-            .flatten()
-            .chain(
-                workspace
-                    .transaction_external_container_children
-                    .values()
-                    .flatten(),
-            )
-        {
-            let Some(canonical) = member.owner_geometry_source else {
-                continue;
-            };
-            if !selected.contains(&canonical) || roots.contains(&canonical) {
+        for (canonical, member) in candidates {
+            if !selected.contains(&canonical) {
                 continue;
             }
             let value = OwnerNodeGeometry::from_node(member);
@@ -1967,15 +1981,13 @@ impl<'a> OwnerScoreSession<'a> {
         let order = workspace.graph_node_order_cow();
         let members = self.packed_group_member_geometry_in_order(workspace, &order)?;
         self.update_member_positions_in_order(workspace, &order)?;
-        let mut geometry = order
-            .iter()
-            .map(|&local| {
-                let canonical = self.canonical_node(local)?;
-                let mut value = OwnerNodeGeometry::from_node(&workspace.nodes[local.0 as usize]);
-                value.position = workspace.position(local);
-                Ok((canonical, value))
-            })
-            .collect::<Result<Vec<_>, OwnerScoreSessionError>>()?;
+        let mut geometry = Vec::with_capacity(order.len() + members.len());
+        for &local in order.iter() {
+            let canonical = self.canonical_node(local)?;
+            let mut value = OwnerNodeGeometry::from_node(&workspace.nodes[local.0 as usize]);
+            value.position = workspace.position(local);
+            geometry.push((canonical, value));
+        }
         geometry.extend(members);
         for (canonical, value) in geometry {
             self.publish_canonical(canonical, value)?;

@@ -107,17 +107,33 @@ impl ArenaGraph {
     /// Their stable arena carriers must therefore contribute the vessel box,
     /// not a hidden member's label, icon, modifier, or self-loop extents.
     fn active_join_bounds(&self, nodes: &[NodeId]) -> Option<(Point, Point)> {
+        // Go's Nodes.getBoundingBox reads the live node pointers. A stable
+        // record whose box already holds the active geometry bit for bit is
+        // that node; only a vessel carrier or a stale box needs a projected
+        // copy.
+        let bits = |point: Point| (point.x.to_bits(), point.y.to_bits());
         let projected = nodes
             .iter()
             .copied()
             .filter_map(|node| {
-                let mut projected = self.nodes[node.0 as usize].clone();
+                let record = &self.nodes[node.0 as usize];
                 let position = self.active_node_position(node)?;
+                let size = self.active_node_size(node);
+                let aggregate =
+                    self.active_node_is_aggregate(node) || record.scoring_is_aggregate_vessel;
+                if !aggregate
+                    && record.position.map(bits) == Some(bits(position))
+                    && bits(record.rect.origin) == bits(position)
+                    && record.rect.size.width.to_bits() == size.width.to_bits()
+                    && record.rect.size.height.to_bits() == size.height.to_bits()
+                {
+                    return Some((node, None));
+                }
+                let mut projected = record.clone();
                 projected.position = Some(position);
                 projected.rect.origin = position;
-                projected.rect.size = self.active_node_size(node);
-                projected.loop_offsets = self.nodes[node.0 as usize].loop_offsets.clone();
-                if self.active_node_is_aggregate(node) || projected.scoring_is_aggregate_vessel {
+                projected.rect.size = size;
+                if aggregate {
                     projected.shape = ShapeKind::Rectangle;
                     projected.external_label = None;
                     projected.icon_position = None;
@@ -126,12 +142,15 @@ impl ArenaGraph {
                     projected.is_multiple = false;
                     projected.loop_offsets = None;
                 }
-                Some((node, projected))
+                Some((node, Some(Box::new(projected))))
             })
             .collect::<Vec<_>>();
         let boxes = projected
             .iter()
-            .map(|(_, node)| Some((node, node.position?)))
+            .map(|(id, node)| {
+                let node = node.as_deref().unwrap_or(&self.nodes[id.0 as usize]);
+                Some((node, node.position?))
+            })
             .collect::<Option<Vec<_>>>()?;
         // Nodes.BoundingBox passes the cluster as allNodes, but
         // Node.OutsideIconReserve counts the owner's whole container in

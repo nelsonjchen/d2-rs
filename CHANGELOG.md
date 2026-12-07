@@ -90,6 +90,10 @@ Each release names the upstream Go D2 commit it matches, from
 
 ### Changed
 
+- TALA placement and routing do less copying and allocation (shared owner
+  score sessions, boxed symmetry workspaces, borrowed label boxes and search
+  guards): 0.4-2% faster wall time on the gate boards, byte-identical output
+  on amd64 and arm64.
 - ELK layout on large diagrams runs 9-19% faster: indexed port sides,
   node positions and self-loop groups replace per-node edge scans, the bend
   spatial index filters by stored bounds, and model-order comparisons

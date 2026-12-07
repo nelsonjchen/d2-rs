@@ -111,7 +111,49 @@ impl PortBuild {
     ) -> Result<(), ()> {
         check(budget)?;
         let order = container_order(graph, None, budget)?;
+        // The containment tests are pure reads of the finished graph. When a
+        // poll only reads the runtime token (counted_scans), find a node's
+        // first containing container, then charge the node's step and one per
+        // container visited, exactly as the stepped scan below would.
+        let boxes = budget.counted_scans().then(|| {
+            order
+                .iter()
+                .map(|&container| {
+                    (
+                        graph.position(container),
+                        graph.nodes[container.0 as usize].rect.size,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
         for &node in &self.members {
+            if let Some(boxes) = &boxes {
+                let point = self.nodes[node].point();
+                let mut scan = Some(None);
+                for (index, &(origin, size)) in boxes.iter().enumerate() {
+                    // A container without a position takes the stepped scan,
+                    // which charges the steps before its nil dereference.
+                    let Some(origin) = origin else {
+                        scan = None;
+                        break;
+                    };
+                    if origin.x <= point.x
+                        && origin.x + size.width >= point.x
+                        && origin.y <= point.y
+                        && origin.y + size.height >= point.y
+                    {
+                        scan = Some(Some(index));
+                        break;
+                    }
+                }
+                if let Some(found) = scan {
+                    budget.step_n(1 + found.map_or(boxes.len(), |index| index + 1) as u64)?;
+                    if let Some(index) = found {
+                        self.nodes[node].write().set_container(Some(order[index]));
+                    }
+                    continue;
+                }
+            }
             step(budget)?;
             for &container in &order {
                 step(budget)?;

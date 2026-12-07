@@ -21,6 +21,24 @@ use d2_rs_core::stable_sort::StableSort;
 use crate::internal::{IdHashMap, IdHashSet};
 use std::borrow::Cow;
 
+/// Closure tables of one `translate_node_with_children_walk`. They are only
+/// probed, extended or sorted, so their capacity and hash order never reach
+/// geometry.
+#[derive(Default)]
+struct TranslateClosureScratch {
+    aggregate_descendant_proxies: IdHashSet<NodeId>,
+    moved: IdHashSet<NodeId>,
+    moved_tala_ids: IdHashSet<i64>,
+    moved_cluster_vessels: IdHashSet<usize>,
+    external_frontier: Vec<i64>,
+    moved_order: Vec<NodeId>,
+}
+
+thread_local! {
+    static TRANSLATE_CLOSURE_SCRATCH: std::cell::Cell<TranslateClosureScratch> =
+        std::cell::Cell::new(TranslateClosureScratch::default());
+}
+
 /// The exact bit pattern of a point, distinguishing -0.0 and NaN payloads.
 #[inline]
 fn point_bits(point: Point) -> (u64, u64) {
@@ -4395,22 +4413,30 @@ impl ArenaGraph {
         // Membership sets are hashed. `moved` is applied below in ascending
         // NodeId order, exactly as the BTreeSet iterated it: nodes sharing a
         // point refresh their rect origins in that order.
-        let aggregate_descendant_proxies =
-            active_descendants.iter().copied().collect::<IdHashSet<_>>();
+        // Reuse this thread's closure tables; a nested walk takes fresh ones.
+        let mut scratch = TRANSLATE_CLOSURE_SCRATCH.take();
+        let TranslateClosureScratch {
+            aggregate_descendant_proxies,
+            moved,
+            moved_tala_ids,
+            moved_cluster_vessels,
+            external_frontier,
+            moved_order,
+        } = &mut scratch;
+        aggregate_descendant_proxies.clear();
+        aggregate_descendant_proxies.extend(active_descendants.iter().copied());
         // The closure below grows both sets; size them once for that growth
         // instead of collecting and then rehashing into a larger table. They
         // are only probed or sorted, so table capacity is not observable.
-        let mut moved = IdHashSet::with_capacity_and_hasher(
-            active_descendants.len() + 1 + 32,
-            Default::default(),
-        );
+        moved.clear();
+        moved.reserve(active_descendants.len() + 1 + 32);
         moved.extend(active_descendants.into_iter().chain(std::iter::once(node)));
         // TALA's induced graphs retain Node pointers shared with their owning
         // Containers map. Rust clones those projections, so translate every
         // projected copy of the moved subtree too, including hidden aggregate
         // vessels that have no stable NodeId.
-        let mut moved_tala_ids =
-            IdHashSet::with_capacity_and_hasher(moved.len() + 32, Default::default());
+        moved_tala_ids.clear();
+        moved_tala_ids.reserve(moved.len() + 32);
         moved_tala_ids.extend(
             moved
                 .iter()
@@ -4421,7 +4447,7 @@ impl ArenaGraph {
         // must not move the vessel. Record vessel traversal at the point where
         // getAllDescendantNodes actually crosses the synthetic vessel instead
         // of inferring it later from the carrier appearing in `moved`.
-        let mut moved_cluster_vessels = IdHashSet::default();
+        moved_cluster_vessels.clear();
         if trace_projection {
             eprintln!(
                 "MOVE_PROJECTION_RUST_CLUSTERS {:?}",
@@ -4441,7 +4467,8 @@ impl ArenaGraph {
         #[cfg(feature = "diagnostic-traces")]
         let verify_closure = crate::internal::trace_env_enabled("D2RS_VERIFY_TRANSLATE_CLOSURE")
             .then(|| (moved.clone(), moved_tala_ids.clone()));
-        let mut external_frontier = moved_tala_ids.iter().copied().collect::<Vec<_>>();
+        external_frontier.clear();
+        external_frontier.extend(moved_tala_ids.iter().copied());
         loop {
             let mut changed = false;
             for (cluster_index, cluster) in self.clusters.iter().enumerate() {
@@ -4565,8 +4592,8 @@ impl ArenaGraph {
         if let Some((initial_moved, initial_tala_ids)) = verify_closure {
             self.verify_translate_closure(
                 (initial_moved, initial_tala_ids),
-                &aggregate_descendant_proxies,
-                (&moved, &moved_tala_ids, &moved_cluster_vessels),
+                aggregate_descendant_proxies,
+                (moved, moved_tala_ids, moved_cluster_vessels),
             );
         }
         // Diagnostic-only witness for parity investigations.  The Go
@@ -4634,9 +4661,10 @@ impl ArenaGraph {
                 position.y += delta.y;
             }
         }
-        let mut moved = moved.into_iter().collect::<Vec<_>>();
-        moved.sort_unstable();
-        for moved in moved {
+        moved_order.clear();
+        moved_order.extend(moved.iter().copied());
+        moved_order.sort_unstable();
+        for &moved in moved_order.iter() {
             if trace_projection {
                 eprintln!(
                     "MOVE_PROJECTION_RUST_MOVED node={} pos={:?}",
@@ -4646,6 +4674,7 @@ impl ArenaGraph {
             }
             self.translate_subtree_node(moved, delta);
         }
+        TRANSLATE_CLOSURE_SCRATCH.set(scratch);
         if let Some(target) = trace_move_child {
             eprintln!(
                 "MOVE_CHILD_RUST after caller={} receiver={} target={} maps={:?} stable={:?}",

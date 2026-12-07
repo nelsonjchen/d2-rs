@@ -716,7 +716,7 @@ impl OwnerSizelessEdgeLengthScorer {
                 .expect("runtime error: invalid memory address or nil pointer dereference");
             abduction_count += frame
                 .owner()
-                .owner_cluster_policy(group)
+                .read_owner_cluster_policy(group)
                 .map_err(owner_score_error)?
                 .edge_abductions
                 .as_ref()
@@ -794,7 +794,7 @@ impl OwnerSizelessEdgeLengthScorer {
                 .expect("runtime error: invalid memory address or nil pointer dereference");
             match frame
                 .owner()
-                .owner_cluster_policy(group)
+                .read_owner_cluster_policy(group)
                 .map_err(owner_score_error)?
                 .arrangement
                 .as_str()
@@ -1763,7 +1763,9 @@ struct SymmetryEvaluation<'a, 'g> {
 /// score nothing the graph holds changes. The tables hold topology only.
 #[derive(Default)]
 pub(super) struct SymmetryWorkspace {
-    frames: Vec<SymmetryFrame>,
+    // Boxed, as symmetry.go pools frame pointers: taking a frame for one
+    // evaluation and returning it moves a pointer, not six buffers.
+    frames: Vec<Option<Box<SymmetryFrame>>>,
     depth: usize,
     tables: bool,
     graph: usize,
@@ -1772,7 +1774,7 @@ pub(super) struct SymmetryWorkspace {
 }
 
 thread_local! {
-    static SYMMETRY_WORKSPACE: std::cell::RefCell<Option<SymmetryWorkspace>> =
+    static SYMMETRY_WORKSPACE: std::cell::RefCell<Option<Box<SymmetryWorkspace>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1782,7 +1784,9 @@ impl SymmetryWorkspace {
             .then_some(&mut self.topology.external_children)
     }
 
-    fn begin(graph: &ArenaGraph, tables: bool) -> Self {
+    // The pooled workspace stays in its box (symmetry.go
+    // getSymmetryWorkspace returns the pooled pointer).
+    fn begin(graph: &ArenaGraph, tables: bool) -> Box<Self> {
         let mut workspace = SYMMETRY_WORKSPACE
             .with(|slot| slot.borrow_mut().take())
             .unwrap_or_default();
@@ -1807,7 +1811,7 @@ impl SymmetryWorkspace {
         workspace
     }
 
-    fn end(mut self) {
+    fn end(mut self: Box<Self>) {
         if self.from_scope {
             let address = self.graph;
             let topology = std::mem::take(&mut self.topology);
@@ -1822,7 +1826,7 @@ impl SymmetryWorkspace {
             });
         }
         self.topology.clear();
-        for frame in &mut self.frames {
+        for frame in self.frames.iter_mut().flatten() {
             frame.seen.clear();
             frame.adjacent.clear();
             frame.children.clear();
@@ -1831,12 +1835,14 @@ impl SymmetryWorkspace {
             frame.matched.clear();
         }
         self.frames.retain(|frame| {
-            frame.seen.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
-                && frame.adjacent.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
-                && frame.children.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
-                && frame.original_children.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
-                && frame.used.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
-                && frame.matched.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+            frame.as_ref().is_none_or(|frame| {
+                frame.seen.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+                    && frame.adjacent.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+                    && frame.children.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+                    && frame.original_children.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+                    && frame.used.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+                    && frame.matched.capacity() <= MAX_SCORING_SCRATCH_ENTRIES
+            })
         });
         self.frames.truncate(MAX_SCORING_SCRATCH_BUFFERS);
         let _ = SYMMETRY_WORKSPACE.try_with(|slot| {
@@ -1847,11 +1853,11 @@ impl SymmetryWorkspace {
         });
     }
 
-    fn push(&mut self, abductions: usize) -> SymmetryFrame {
+    fn push(&mut self, abductions: usize) -> Box<SymmetryFrame> {
         if self.depth == self.frames.len() {
-            self.frames.push(SymmetryFrame::default());
+            self.frames.push(None);
         }
-        let mut frame = std::mem::take(&mut self.frames[self.depth]);
+        let mut frame = self.frames[self.depth].take().unwrap_or_default();
         self.depth += 1;
         frame.seen.clear();
         frame.adjacent.clear();
@@ -1863,9 +1869,9 @@ impl SymmetryWorkspace {
         frame
     }
 
-    fn pop(&mut self, frame: SymmetryFrame) {
+    fn pop(&mut self, frame: Box<SymmetryFrame>) {
         self.depth -= 1;
-        self.frames[self.depth] = frame;
+        self.frames[self.depth] = Some(frame);
     }
 }
 
@@ -5367,10 +5373,18 @@ impl ArenaGraph {
         else {
             return Ok(None);
         };
-        let policy = frame
+        // Only Row and Column select a penalty; read the policy in place.
+        let arrangement = match frame
             .owner()
-            .owner_cluster_policy(group)
-            .map_err(owner_score_error)?;
+            .read_owner_cluster_policy(group)
+            .map_err(owner_score_error)?
+            .arrangement
+            .as_str()
+        {
+            "Row" => "Row",
+            "Column" => "Column",
+            _ => "",
+        };
         let fields = frame
             .owner()
             .owner_group_fields(group)
@@ -5394,7 +5408,7 @@ impl ArenaGraph {
                 self.sized_box_orientation(left, right)
             })
         };
-        let orientation_penalty = match policy.arrangement.as_str() {
+        let orientation_penalty = match arrangement {
             "Row" if matches!(edge_direction, Orientation::Left | Orientation::Right) => {
                 turn_cost * 2.0
             }
@@ -5411,7 +5425,7 @@ impl ArenaGraph {
         {
             let external = if first == other { second } else { first };
             let other_direction = orientation(vessel_box, live_box(external)?);
-            let side = |direction| match policy.arrangement.as_str() {
+            let side = |direction| match arrangement {
                 "Row" => match direction {
                     Orientation::TopLeft | Orientation::Top | Orientation::TopRight => -1,
                     Orientation::BottomLeft | Orientation::Bottom | Orientation::BottomRight => 1,
@@ -5428,7 +5442,7 @@ impl ArenaGraph {
                 side_penalty = turn_cost;
             }
         }
-        let center_cost = match policy.arrangement.as_str() {
+        let center_cost = match arrangement {
             "Row" if matches!(this_direction, Orientation::Top | Orientation::Bottom) => {
                 let vessel_box = vessel_box.expect("cardinal orientation requires TopLeft");
                 let other_box = other_box.expect("cardinal orientation requires TopLeft");
@@ -8309,7 +8323,7 @@ impl ArenaGraph {
                         .expect("runtime error: invalid memory address or nil pointer dereference");
                     let policy = frame
                         .owner()
-                        .owner_cluster_policy(group)
+                        .read_owner_cluster_policy(group)
                         .map_err(owner_score_error)?;
                     direction = match policy.arrangement.as_str() {
                         "Row" => Orientation::Bottom,

@@ -3308,19 +3308,31 @@ impl ArenaGraph {
         self.transpose_node_with_mode(node, local_edge_score, false, owner_session)
     }
 
+    /// Transaction.repositionContainers refits the parent around its
+    /// children without translating them. Publish the actual boxes,
+    /// including retained descendants, before reading owner medians or
+    /// routes; a root delta alone would move those children again.
+    fn publish_transpose_geometry(
+        &self,
+        owner_session: &mut Option<&mut OwnerScoreSession>,
+    ) -> Result<(), OptimizationError> {
+        if let Some(session) = owner_session.as_deref_mut() {
+            session
+                .publish_packed_scope_geometry(self)
+                .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Scores `node` after `publish_transpose_geometry` published this
+    /// graph. Scoring borrows the session and graph immutably, so one
+    /// publication serves every node of one transpose length.
     fn transpose_edge_length(
         &self,
         node: NodeId,
         owner_session: &mut Option<&mut OwnerScoreSession>,
     ) -> Result<f64, OptimizationError> {
         if let Some(session) = owner_session.as_deref_mut() {
-            // Transaction.repositionContainers refits the parent around its
-            // children without translating them. Publish the actual boxes,
-            // including retained descendants, before reading owner medians
-            // or routes; a root delta alone would move those children again.
-            session
-                .publish_packed_scope_geometry(self)
-                .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
             let canonical = session
                 .canonical_node(node)
                 .map_err(|error| OptimizationError::Invalid(error.to_string()))?;
@@ -3646,6 +3658,7 @@ impl ArenaGraph {
                                 owner_session: &mut Option<&mut OwnerScoreSession>|
          -> Result<f64, OptimizationError> {
             if local_edge_score {
+                graph.publish_transpose_geometry(owner_session)?;
                 let mut sum = graph.transpose_edge_length(node, owner_session)?;
                 for adjacent in &adjacent {
                     sum += graph.transpose_edge_length(*adjacent, owner_session)?;

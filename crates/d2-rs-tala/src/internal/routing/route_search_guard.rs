@@ -832,6 +832,21 @@ impl<'a> LocalRouteSearchWork<'a> {
         if count == 0 && self.done().is_some() {
             return self.check();
         }
+        // Ten nonzero charges that all stay on add_impl's counting fast path
+        // (in limit, below the next poll) only count.
+        let used = self.used.get();
+        let units = count as u64;
+        if units != 0
+            && (self.defer_aggregate || self.aggregate.is_none())
+            && self.scope_has_done.get()
+            && units
+                .checked_mul(10)
+                .and_then(|total| used.checked_add(total))
+                .is_some_and(|end| end <= self.limit && end < self.next_context_check.get())
+        {
+            self.used.set(used + 10 * units);
+            return self.check();
+        }
         for _ in 0..10 {
             self.add(count as u64)?;
         }
@@ -956,22 +971,27 @@ impl<'a> LocalRouteSearchWork<'a> {
         self.step_slow()
     }
 
-    /// `units` consecutive `step` calls. When every one of them would take
-    /// step's counting fast path, the count is added at once.
+    /// `units` consecutive `step` calls. Every run of steps that would take
+    /// step's counting fast path is added at once; only the steps that reach
+    /// the polling stride or the limit take the complete source path.
     #[inline]
     pub(super) fn step_n(&self, units: u64) -> Result<(), ()> {
-        let used = self.used.get();
-        if self.scope_has_done.get()
-            && (self.defer_aggregate || self.aggregate.is_none())
-            && used
-                .checked_add(units)
-                .is_some_and(|end| end <= self.limit && end <= self.next_context_check.get())
-        {
-            self.used.set(used + units);
-            return Ok(());
-        }
-        for _ in 0..units {
+        let mut remaining = units;
+        while remaining > 0 {
+            let used = self.used.get();
+            if self.scope_has_done.get() && (self.defer_aggregate || self.aggregate.is_none()) {
+                // step's fast path holds exactly while used stays below both
+                // the next poll and the limit; neither changes on that path.
+                let ceiling = self.limit.min(self.next_context_check.get());
+                if used < ceiling {
+                    let run = (ceiling - used).min(remaining);
+                    self.used.set(used + run);
+                    remaining -= run;
+                    continue;
+                }
+            }
             self.step()?;
+            remaining -= 1;
         }
         Ok(())
     }
@@ -1151,6 +1171,48 @@ mod tests {
             }
         }
         assert!(bulk_count > 20, "{bulk_count}");
+    }
+
+    #[test]
+    fn charge_overlap_checks_matches_ten_charges() {
+        let make = |limit: u64, used: u64, next: u64, has_done: bool| {
+            let guard = LocalRouteSearchWork::new(limit);
+            guard.used.set(used);
+            guard.next_context_check.set(next);
+            guard.scope_has_done.set(has_done);
+            guard
+        };
+        for limit in [0u64, 5, 1023, 1024, 1500] {
+            for used in [0u64, 3, 1000, 1023, 1024] {
+                for next in [0u64, 1, 1024, 1030, 2048] {
+                    for has_done in [false, true] {
+                        for count in [0usize, 1, 2, 3, 50, 200] {
+                            let bulk = make(limit, used, next, has_done);
+                            let single = make(limit, used, next, has_done);
+                            let bulk_result = bulk.charge_overlap_checks(count);
+                            let single_result = (|| {
+                                if count == 0 && single.done().is_some() {
+                                    return single.check();
+                                }
+                                for _ in 0..10 {
+                                    single.add(count as u64)?;
+                                }
+                                single.check()
+                            })();
+                            let case = (limit, used, next, has_done, count);
+                            assert_eq!(bulk_result, single_result, "{case:?}");
+                            assert_eq!(bulk.used.get(), single.used.get(), "{case:?}");
+                            assert_eq!(bulk.exhausted.get(), single.exhausted.get(), "{case:?}");
+                            assert_eq!(
+                                bulk.next_context_check.get(),
+                                single.next_context_check.get(),
+                                "{case:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

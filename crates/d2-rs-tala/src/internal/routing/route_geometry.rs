@@ -66,6 +66,13 @@ impl SegmentBox {
         }
     }
 
+    /// The normalized `[left, right, top, bottom]` extents, or None for a box
+    /// that no segment intersects.
+    #[inline]
+    pub(in crate::internal) fn extents(&self) -> Option<[f64; 4]> {
+        (!self.never).then_some([self.left, self.right, self.top, self.bottom])
+    }
+
     /// This is TALA's layoutgraph.segmentIntersectsBox verbatim in geometric
     /// terms. A single-point boundary touch is admissible; only a positive
     /// length of the segment inside the closed box is an intersection.

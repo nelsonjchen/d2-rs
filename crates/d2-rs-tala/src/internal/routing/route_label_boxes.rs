@@ -13,6 +13,107 @@
 use super::route_geometry::SegmentBox;
 use super::*;
 
+/// Boxes grouped by the closed slabs of one axis, so that a segment constant
+/// on that axis visits only the boxes whose extent contains its coordinate.
+/// Slab `2k + 1` is the single coordinate `edges[k]`; slab `2k` is the open
+/// gap below it, and the last slab the gap above every edge.
+#[derive(Default)]
+struct SlabIndex {
+    /// Sorted distinct box extents on the axis.
+    edges: Vec<f64>,
+    /// Slab `s` lists `members[offsets[s]..offsets[s + 1]]`, in box order.
+    offsets: Vec<u32>,
+    members: Vec<u32>,
+}
+
+impl SlabIndex {
+    /// The y and x indices of `boxes`, or None when an extent is not finite
+    /// or overlapping boxes would make an index large.
+    fn build_pair(boxes: &[SegmentBox]) -> Option<(Self, Self)> {
+        let extents = boxes.iter().map(SegmentBox::extents).collect::<Vec<_>>();
+        let by_y = Self::build(
+            &extents
+                .iter()
+                .map(|extent| extent.map(|[_, _, top, bottom]| (top, bottom)))
+                .collect::<Vec<_>>(),
+        )?;
+        let by_x = Self::build(
+            &extents
+                .iter()
+                .map(|extent| extent.map(|[left, right, _, _]| (left, right)))
+                .collect::<Vec<_>>(),
+        )?;
+        Some((by_y, by_x))
+    }
+
+    /// `extents[i]` is box i's closed `(low, high)` extent, `low <= high`, or
+    /// None for a box no segment intersects.
+    fn build(extents: &[Option<(f64, f64)>]) -> Option<Self> {
+        let mut edges = Vec::with_capacity(extents.len() * 2);
+        for &(low, high) in extents.iter().flatten() {
+            if !low.is_finite() || !high.is_finite() || low > high {
+                return None;
+            }
+            edges.push(low);
+            edges.push(high);
+        }
+        edges.sort_by(f64::total_cmp);
+        edges.dedup_by(|right, left| *right == *left);
+        // Box (low, high) covers the slabs from its low edge's point slab to
+        // its high edge's, the gaps between them included.
+        let slab_range = |low: f64, high: f64| {
+            (
+                2 * edges.partition_point(|&edge| edge < low) + 1,
+                2 * edges.partition_point(|&edge| edge < high) + 1,
+            )
+        };
+        let slab_count = 2 * edges.len() + 1;
+        let mut offsets = vec![0u32; slab_count + 1];
+        let mut total = 0usize;
+        for &(low, high) in extents.iter().flatten() {
+            let (first, last) = slab_range(low, high);
+            total += last - first + 1;
+            for slab in first..=last {
+                offsets[slab + 1] += 1;
+            }
+        }
+        if total > 64 * extents.len() + 4096 {
+            return None;
+        }
+        for slab in 0..slab_count {
+            offsets[slab + 1] += offsets[slab];
+        }
+        let mut cursor = offsets.clone();
+        let mut members = vec![0u32; total];
+        for (index, extent) in extents.iter().enumerate() {
+            let Some((low, high)) = *extent else {
+                continue;
+            };
+            let (first, last) = slab_range(low, high);
+            for slab in first..=last {
+                members[cursor[slab] as usize] = index as u32;
+                cursor[slab] += 1;
+            }
+        }
+        Some(Self {
+            edges,
+            offsets,
+            members,
+        })
+    }
+
+    /// The boxes, in box order, whose closed extent contains finite `value`.
+    fn candidates(&self, value: f64) -> &[u32] {
+        let index = self.edges.partition_point(|&edge| edge < value);
+        let slab = if self.edges.get(index) == Some(&value) {
+            2 * index + 1
+        } else {
+            2 * index
+        };
+        &self.members[self.offsets[slab] as usize..self.offsets[slab + 1] as usize]
+    }
+}
+
 #[derive(Clone, Copy)]
 struct HitSpan {
     start: u32,
@@ -35,6 +136,8 @@ pub(super) struct RouteLabelBoxes {
     /// order, the order the search inventory adds their costs in.
     nodes: Vec<(NodeId, Rect)>,
     boxes: Vec<SegmentBox>,
+    /// `boxes` by closed y and x extents, for horizontal and vertical edges.
+    slabs: Option<(SlabIndex, SlabIndex)>,
     /// Indexed by static OVG edge id.
     spans: Vec<HitSpan>,
     pool: Vec<u32>,
@@ -144,6 +247,7 @@ impl RouteLabelBoxes {
                 .iter()
                 .map(|(_, rect)| SegmentBox::new(*rect))
                 .collect();
+            self.slabs = SlabIndex::build_pair(&self.boxes);
             self.nodes = full;
             self.pool.clear();
             self.spans.clear();
@@ -183,9 +287,29 @@ impl RouteLabelBoxes {
             span
         } else {
             let start = self.pool.len();
-            for (index, segment_box) in self.boxes.iter().enumerate() {
-                if segment_box.intersects(points[0], points[1]) {
-                    self.pool.push(index as u32);
+            // An axis-aligned edge can only hit the boxes whose closed extent
+            // on the other axis contains its coordinate: segmentIntersectsBox
+            // rejects every other box first. Test those, in box order.
+            let [first, second] = points;
+            let finite = [first.x, first.y, second.x, second.y]
+                .iter()
+                .all(|value| value.is_finite());
+            let candidates = match &self.slabs {
+                Some((by_y, _)) if finite && first.y == second.y => Some(by_y.candidates(first.y)),
+                Some((_, by_x)) if finite && first.x == second.x => Some(by_x.candidates(first.x)),
+                _ => None,
+            };
+            if let Some(candidates) = candidates {
+                for &index in candidates {
+                    if self.boxes[index as usize].intersects(first, second) {
+                        self.pool.push(index);
+                    }
+                }
+            } else {
+                for (index, segment_box) in self.boxes.iter().enumerate() {
+                    if segment_box.intersects(first, second) {
+                        self.pool.push(index as u32);
+                    }
                 }
             }
             let span = HitSpan {
@@ -203,5 +327,90 @@ impl RouteLabelBoxes {
             }
         }
         cost
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Slab candidates find exactly the boxes a full scan finds, in order,
+    /// for axis-aligned segments on, between and beyond every box edge.
+    #[test]
+    fn slab_candidates_match_full_scan() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |modulus: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % modulus
+        };
+        let mut boxes = Vec::new();
+        for index in 0..60 {
+            let origin = Point {
+                x: next(40) as f64 * 5.0 - 100.0,
+                y: next(40) as f64 * 5.0 - 100.0,
+            };
+            let size = crate::Size {
+                width: next(8) as f64 * 5.0 - 5.0,
+                height: next(8) as f64 * 5.0 - 5.0,
+            };
+            boxes.push(if index % 17 == 0 {
+                SegmentBox::NEVER
+            } else {
+                SegmentBox::new(Rect { origin, size })
+            });
+        }
+        boxes.push(SegmentBox::new(Rect {
+            origin: Point { x: -0.0, y: -0.0 },
+            size: crate::Size {
+                width: 0.0,
+                height: 10.0,
+            },
+        }));
+        let (by_y, by_x) = SlabIndex::build_pair(&boxes).expect("finite boxes");
+        let mut checked = 0;
+        for step in -45..=45 {
+            let value = step as f64 * 2.5;
+            for (low, high) in [(-120.0, 120.0), (value - 7.5, value + 2.5), (0.0, 0.0)] {
+                for (first, second, candidates) in [
+                    (
+                        Point { x: low, y: value },
+                        Point { x: high, y: value },
+                        by_y.candidates(value),
+                    ),
+                    (
+                        Point { x: value, y: high },
+                        Point { x: value, y: low },
+                        by_x.candidates(value),
+                    ),
+                ] {
+                    let full = (0..boxes.len() as u32)
+                        .filter(|&index| boxes[index as usize].intersects(first, second))
+                        .collect::<Vec<_>>();
+                    let indexed = candidates
+                        .iter()
+                        .copied()
+                        .filter(|&index| boxes[index as usize].intersects(first, second))
+                        .collect::<Vec<_>>();
+                    assert_eq!(indexed, full, "{first:?} {second:?}");
+                    checked += full.len();
+                }
+            }
+        }
+        assert!(checked > 100, "{checked}");
+        assert!(
+            SlabIndex::build_pair(&[SegmentBox::new(Rect {
+                origin: Point {
+                    x: f64::INFINITY,
+                    y: 0.0
+                },
+                size: crate::Size {
+                    width: 1.0,
+                    height: 1.0
+                },
+            })])
+            .is_none()
+        );
     }
 }
