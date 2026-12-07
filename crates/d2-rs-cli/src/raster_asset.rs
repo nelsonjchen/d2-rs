@@ -312,7 +312,22 @@ fn resolve_at(
         )));
     }
     context()?;
-    probe(icon, icon, None, &bytes).map(Outcome::Data)
+    // imageasset/resolve.go loadLocal: the MIME hint is
+    // mime.TypeByExtension(strings.ToLower(filepath.Ext(path))), and .svgz
+    // declares SVG.
+    let name = resolved
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = name.rfind('.').map_or("", |dot| &name[dot..]);
+    let mime_hint = if extension.eq_ignore_ascii_case(".svgz") {
+        Some("image/svg+xml".to_owned())
+    } else {
+        let lower = String::from_utf8_lossy(&d2_rs_core::ir::go_lowercase(extension.as_bytes()))
+            .into_owned();
+        d2_rs_render::mime_type_by_extension(&lower)
+    };
+    probe(icon, icon, mime_hint.as_deref(), &bytes).map(Outcome::Data)
 }
 
 /// net/url.PathUnescape for encodePathSegment. `+` is not a space. A malformed
@@ -551,6 +566,38 @@ pub(super) fn inputs<'a>(
             let name = d2_rs_core::edge_abs_id(graph, id).expect("live authored edge");
             inputs.push((
                 format!("connection {}", d2_rs_core::quote_go_bytes(name.as_bytes())),
+                icon,
+            ));
+        }
+    }
+    // d2scenebuild/assets.go preflightAssets resolves every labelled legend
+    // shape's icon after the board's own shapes and connections. The target
+    // legend already omits zero-opacity shapes, so each remaining icon is
+    // emitted.
+    if let Some(legend) = &graph.legend
+        && let Some(source) = legend.source_graph.as_deref()
+    {
+        for (index, shape) in legend.shapes.iter().enumerate() {
+            if shape.label.is_empty() {
+                continue;
+            }
+            let Some(id) = shape.source_node else {
+                continue;
+            };
+            let Some(icon) = source.styles.get(&id).and_then(|style| style.icon.as_deref())
+            else {
+                continue;
+            };
+            let name = source
+                .graph
+                .node(id)
+                .map(|node| node.external_id.as_str())
+                .unwrap_or_default();
+            inputs.push((
+                format!(
+                    "legend shape[{index}] {}",
+                    d2_rs_core::quote_go_bytes(name.as_bytes())
+                ),
                 icon,
             ));
         }

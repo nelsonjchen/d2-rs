@@ -17,6 +17,11 @@ enum Signature {
     Text,
 }
 
+/// Go mime.TypeByExtension over the built-in and system tables.
+pub(super) fn type_by_extension(extension: &str) -> Option<String> {
+    registry::lookup(extension)
+}
+
 pub(super) fn sniff(href: &str, bytes: &[u8]) -> String {
     let path = if href.starts_with("http://") || href.starts_with("https://") {
         let path = super::parse_hash_url(Some(href))

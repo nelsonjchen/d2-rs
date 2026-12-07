@@ -68,6 +68,10 @@ pub fn prepare_image_asset_bytes(
     mime_hint: Option<&str>,
     bytes: &[u8],
 ) -> Result<Vec<u8>, String> {
+    // imageasset/probe.go probeResource rejects an empty resource first.
+    if bytes.is_empty() {
+        return Err("empty image resource".into());
+    }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         // internal/rasterimage.Config validates every PNG/APNG chunk before
         // image.DecodeConfig, even when SVG bundling never decodes pixels.
@@ -79,14 +83,8 @@ pub fn prepare_image_asset_bytes(
     if !raster_asset_validation::signature(bytes).is_empty() {
         return Ok(bytes.to_vec());
     }
-    let declared = svg_asset_codec::declared_svg(source)
-        || mime_hint.is_some_and(|hint| {
-            hint.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("image/svg+xml")
-        });
+    let hint = mime_hint.map(normalize_image_mime).unwrap_or_default();
+    let declared = svg_asset_codec::declared_svg(source) || hint == "image/svg+xml";
     let looks_xml = bytes
         .strip_prefix(&[0xef, 0xbb, 0xbf])
         .unwrap_or(bytes)
@@ -94,10 +92,40 @@ pub fn prepare_image_asset_bytes(
         .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
         == Some(&b'<');
     if !declared && !looks_xml {
-        return Err("unsupported or malformed image".into());
+        // probeResource names the declared type, or the sniffed one when the
+        // source declared none.
+        return Err(if hint.is_empty() {
+            let sniffed = normalize_image_mime(d2_rs_render::detect_image_mime(bytes));
+            format!(
+                "unsupported or malformed image (sniffed {})",
+                d2_rs_core::quote_go_bytes(sniffed.as_bytes())
+            )
+        } else {
+            format!(
+                "unsupported or malformed image with MIME type {}",
+                d2_rs_core::quote_go_bytes(hint.as_bytes())
+            )
+        });
     }
     svg_asset_codec::prepare(bytes, declared, svg_asset_codec::CLI_SVG_LIMIT)
         .map(|bytes| bytes.into_owned())
+}
+
+/// imageasset/probe.go normalizeMIME: the bare lowercase media type, with the
+/// probe's canonical aliases.
+fn normalize_image_mime(value: &str) -> String {
+    let value = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match value.as_str() {
+        "image/jpg" | "image/pjpeg" => "image/jpeg".into(),
+        "image/x-png" => "image/png".into(),
+        "text/xml" | "application/xml" | "application/svg+xml" => "image/svg+xml".into(),
+        _ => value,
+    }
 }
 
 /// Formats understood by the native exporter.
@@ -3510,6 +3538,34 @@ mod tests {
             pixels
                 .chunks_exact(3)
                 .any(|pixel| pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80)
+        );
+    }
+
+    #[test]
+    fn unprobeable_assets_name_the_declared_or_sniffed_type() {
+        // imageasset/probe.go probeResource: an empty resource, then the
+        // declared MIME hint, then http.DetectContentType.
+        assert_eq!(
+            prepare_image_asset_bytes("./icon.png", Some("image/png"), b"").unwrap_err(),
+            "empty image resource"
+        );
+        let bitmap = b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00";
+        assert_eq!(
+            prepare_image_asset_bytes("./icon.bmp", Some("image/bmp"), bitmap).unwrap_err(),
+            "unsupported or malformed image with MIME type \"image/bmp\""
+        );
+        assert_eq!(
+            prepare_image_asset_bytes("./icon.png", Some("IMAGE/X-PNG; q=1"), b"hello\n")
+                .unwrap_err(),
+            "unsupported or malformed image with MIME type \"image/png\""
+        );
+        assert_eq!(
+            prepare_image_asset_bytes("./icon", None, bitmap).unwrap_err(),
+            "unsupported or malformed image (sniffed \"image/bmp\")"
+        );
+        assert_eq!(
+            prepare_image_asset_bytes("./icon", None, b"hello\n").unwrap_err(),
+            "unsupported or malformed image (sniffed \"text/plain\")"
         );
     }
 

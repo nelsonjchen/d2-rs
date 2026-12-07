@@ -20,6 +20,11 @@ pub use target::d2svg::png_strokes;
 pub fn detect_image_mime(bytes: &[u8]) -> &'static str {
     image_mime::detect(bytes)
 }
+/// Go mime.TypeByExtension: the registered media type of a dotted file
+/// extension (imageasset/resolve.go loadLocal derives its MIME hint from it).
+pub fn mime_type_by_extension(extension: &str) -> Option<String> {
+    image_mime::type_by_extension(extension)
+}
 pub mod markdown_scene;
 mod native_markdown_fonts;
 #[doc(hidden)]
